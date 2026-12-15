@@ -10,11 +10,11 @@ python-dotenv>=1.0.1
 numpy>=1.26.4,<2.3.0
 scipy>=1.13.0
 
-# Speech Recognition (CUDA 12.x / cuDNN 9.x)
+# Speech Recognition (CUDA 12.x/13.x; RTX 50-series Blackwell supports cu130 / cu128)
 faster-whisper>=1.1.0
-# Install PyTorch CUDA build matching your driver, e.g.:
-# pip install torch --index-url https://download.pytorch.org/whl/cu124
-torch>=2.4.0
+# Install PyTorch CUDA build matching your GPU/driver (e.g. RTX 5060 Ti):
+# pip install torch --index-url https://download.pytorch.org/whl/cu130
+torch>=2.7.0
 
 # Optional development & testing
 pytest>=8.2.0

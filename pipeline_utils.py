@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -147,6 +148,29 @@ def load_dotenv_if_present(env_path: Path) -> None:
             os.environ[key] = value
 
 
+def resolve_binary_path(binary_name: str) -> str:
+    """Resolve an executable name (like ffmpeg/ffprobe), checking WinGet paths on Windows if needed."""
+    text = str(binary_name).strip()
+    if not text:
+        return text
+    found = shutil.which(text)
+    if found:
+        return found
+    if os.name == "nt" and Path(text).name in {"ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe"}:
+        exe_name = text if text.lower().endswith(".exe") else f"{text}.exe"
+        local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+        if local_app.exists():
+            winget_link = local_app / "Microsoft" / "WinGet" / "Links" / exe_name
+            if winget_link.exists():
+                return str(winget_link)
+            pkg_root = local_app / "Microsoft" / "WinGet" / "Packages"
+            if pkg_root.exists():
+                for match in sorted(pkg_root.glob(f"Gyan.FFmpeg*/**/bin/{exe_name}"), reverse=True):
+                    if match.is_file():
+                        return str(match)
+    return text
+
+
 def load_config(config_path: str | Path) -> dict[str, Any]:
     """Load YAML or JSON configuration, apply environment overrides, and resolve paths."""
     cfg_file = Path(config_path).resolve()
@@ -192,6 +216,9 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         val = paths_cfg.get(key)
         if val:
             resolved_paths[key] = resolve_runtime_path(val, base_dir)
+    for bin_key in ("ffmpeg_bin", "ffprobe_bin"):
+        if paths_cfg.get(bin_key):
+            paths_cfg[bin_key] = resolve_binary_path(str(paths_cfg[bin_key]))
     config["resolved_paths"] = resolved_paths
 
     # Environment variable overrides for secrets & Ollama

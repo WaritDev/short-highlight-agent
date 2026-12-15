@@ -131,6 +131,7 @@ def build_ffmpeg_render_command(
     output_mp4: Path,
     render_cfg: dict[str, Any],
     use_cpu_fallback: bool = False,
+    filter_text: str | None = None,
 ) -> list[str]:
     """Build the FFmpeg command for h264_nvenc (or libx264 fallback) MP4 encoding."""
     audio_codec = str(render_cfg.get("audio_codec", "aac"))
@@ -144,13 +145,17 @@ def build_ffmpeg_render_command(
         cq = str(render_cfg.get("nvenc_cq", 23))
         video_args = ["-c:v", vcodec, "-preset", preset, "-cq", cq, "-b:v", "0"]
 
+    if filter_text is not None and len(filter_text) < 12000:
+        filter_args = ["-filter_complex", filter_text]
+    else:
+        filter_args = ["-/filter_complex", filter_script_name]
+
     return [
         ffmpeg_bin,
         "-y",
         "-i",
         str(video_path),
-        "-filter_complex_script",
-        filter_script_name,
+        *filter_args,
         "-map",
         "[vout]",
         "-map",
@@ -212,6 +217,7 @@ def render_clip_preview(
         output_mp4=output_mp4,
         render_cfg=render_cfg,
         use_cpu_fallback=False,
+        filter_text=filter_text,
     )
     if logger:
         logger.info("Rendering 9:16 preview MP4 -> %s", output_mp4)
@@ -229,6 +235,7 @@ def render_clip_preview(
                 output_mp4=output_mp4,
                 render_cfg=render_cfg,
                 use_cpu_fallback=True,
+                filter_text=filter_text,
             )
             run_command(cpu_cmd, cwd=package_dir, logger=logger)
         else:

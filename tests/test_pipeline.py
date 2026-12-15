@@ -313,6 +313,45 @@ class TestStep1AudioTranscribe(unittest.TestCase):
             self.assertLessEqual(cand["duration"], 75.0)
         self.assertEqual(cands[0]["obs_markers"], markers)
 
+    def test_detect_audio_spikes_with_real_wav(self) -> None:
+        try:
+            import numpy as np
+            from scipy.io import wavfile
+        except ImportError:
+            self.skipTest("numpy/scipy not installed in current interpreter")
+
+        sr = 16000
+        duration = 20
+        t = np.linspace(0, duration, sr * duration, endpoint=False)
+        # Quiet baseline (~ -32 dBFS) plus two loud spikes at 5s and 14s
+        signal = 0.02 * np.sin(2 * np.pi * 220 * t)
+        signal[sr * 5 : int(sr * 5.8)] += 0.65 * np.sin(2 * np.pi * 440 * t[: int(sr * 0.8)])
+        signal[sr * 14 : int(sr * 14.8)] += 0.70 * np.sin(2 * np.pi * 520 * t[: int(sr * 0.8)])
+        pcm = np.clip(signal * 32767.0, -32768, 32767).astype(np.int16)
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "mic_clean.wav"
+            wavfile.write(str(wav_path), sr, pcm)
+            res = step1_audio_transcribe.detect_audio_spikes(
+                wav_path, window_seconds=0.5, prominence_db=8.5, min_distance_seconds=4.0
+            )
+            self.assertGreaterEqual(len(res["spikes"]), 2)
+            spike_times = [s["time"] for s in res["spikes"]]
+            self.assertTrue(any(4.5 <= st <= 6.5 for st in spike_times))
+            self.assertTrue(any(13.5 <= st <= 15.5 for st in spike_times))
+
+    def test_project_config_yaml_loads_cleanly(self) -> None:
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML not installed in current interpreter")
+
+        cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+        self.assertEqual(cfg["ollama"]["model"], "gemma4:12b")
+        self.assertEqual(cfg["resolve_export"]["width"], 1080)
+        self.assertEqual(cfg["resolve_export"]["height"], 1920)
+        self.assertEqual(cfg["resolve_export"]["fps"], 60)
+
 
 class TestStep2LlmCurator(unittest.TestCase):
     def test_extract_json_payload_handles_fences_and_trailing_commas(self) -> None:

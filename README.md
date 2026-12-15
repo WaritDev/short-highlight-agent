@@ -51,8 +51,8 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
-# Install CUDA-enabled PyTorch if needed for your CUDA driver:
-# pip install torch --index-url https://download.pytorch.org/whl/cu124
+# Install CUDA-enabled PyTorch for RTX 5060 Ti (CUDA 13.0 / cu128):
+# pip install --force-reinstall torch --index-url https://download.pytorch.org/whl/cu130
 ```
 
 ### Credentials & Configuration
