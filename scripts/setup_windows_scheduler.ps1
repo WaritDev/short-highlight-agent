@@ -2,11 +2,19 @@
 param(
     [string]$TaskName = "ViralStreamHighlightEditor_0230",
     [string]$TriggerTime = "02:30",
-    [string]$PythonExe = "python"
+    [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+if ([string]::IsNullOrWhiteSpace($PythonExe)) {
+    $VenvPython = Join-Path $ProjectDir ".venv\Scripts\python.exe"
+    if (Test-Path $VenvPython) {
+        $PythonExe = $VenvPython
+    } else {
+        $PythonExe = "python"
+    }
+}
 $ScriptPath = Join-Path $ProjectDir "main_pipeline.py"
 $ConfigPath = Join-Path $ProjectDir "config.yaml"
 
