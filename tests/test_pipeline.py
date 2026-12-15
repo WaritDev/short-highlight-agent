@@ -450,12 +450,27 @@ class TestStep2LlmCurator(unittest.TestCase):
 
             self.assertEqual(len(res["selected_clips"]), 1)
             self.assertEqual(res["selected_clips"][0]["viral_score"], 9.2)
+            # Whisper-anchored merging preserves BOTH segments even though LLM only corrected 1
+            self.assertEqual(len(res["selected_clips"][0]["corrected_segments"]), 2)
+            self.assertEqual(res["selected_clips"][0]["corrected_segments"][0]["text"], "โลว์แล้ว")
+            self.assertEqual(res["selected_clips"][0]["corrected_segments"][1]["text"], "แตกหนึ่ง สวยพี่")
             self.assertEqual(len(res["selected_clips"][0]["keyframes"]), 4)
             # Verify Pass 2 received multimodal list content with 4 image_url frames
             p2_call_content = fake_client.chat_json.call_args_list[1].kwargs["user_content"]
             image_parts = [p for p in p2_call_content if p["type"] == "image_url"]
             self.assertEqual(len(image_parts), 4)
             fake_client.unload_model.assert_called_once()
+
+    def test_filter_verified_clips_drops_low_score_junk(self) -> None:
+        clips = [
+            {"clip_id": "a", "viral_score": 8.5},
+            {"clip_id": "b", "viral_score": 2.0},
+        ]
+        filtered = step2_llm_curator.filter_verified_clips(
+            clips, min_viral_score=7.0, min_final_clips=3, min_acceptable_score=5.0
+        )
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(filtered[0]["viral_score"], 8.5)
 
 
 class TestStep3AndStep4ResolveRender(unittest.TestCase):
@@ -579,11 +594,16 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
                 obs_layout=cfg["obs_layout"],
                 resolve_cfg=cfg["resolve_export"],
                 audio_cfg=cfg["audio"],
+                fonts_dir="../../../fonts",
+                render_cfg=cfg["render"],
             )
             self.assertIn("highpass=f=80", fg)
             self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", fg)
+            self.assertIn("aresample=48000", fg)
+            self.assertIn("afade=t=in", fg)
+            self.assertIn("setsar=1", fg)
             self.assertIn("vstack=inputs=2", fg)
-            self.assertIn("ass=preview_burn.ass", fg)
+            self.assertIn("ass=preview_burn.ass:fontsdir=../../../fonts", fg)
 
             # Test NVENC failure -> libx264 fallback
             calls = []
@@ -792,10 +812,13 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             history = pipeline_utils.load_history(cfg["resolved_paths"]["history_file"])
             self.assertTrue(pipeline_utils.is_video_processed(history, raw_vid))
-            # Verify Telegram sendMessage + sendVideo were both called
+            # Verify Telegram sendMessage + sendVideo were both called with explicit 9:16 dimensions
             urls = [call.args[0] for call in fake_requests.post.call_args_list]
             self.assertTrue(any(u.endswith("/sendMessage") for u in urls))
-            self.assertTrue(any(u.endswith("/sendVideo") for u in urls))
+            video_calls = [c for c in fake_requests.post.call_args_list if c.args[0].endswith("/sendVideo")]
+            self.assertEqual(len(video_calls), 1)
+            self.assertEqual(video_calls[0].kwargs["data"]["width"], 1080)
+            self.assertEqual(video_calls[0].kwargs["data"]["height"], 1920)
 
 
 if __name__ == "__main__":

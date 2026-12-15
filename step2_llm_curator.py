@@ -23,8 +23,8 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 1. **The 2-Second Hook Rule:** Never start a clip with dead air, throat clearing, or slow rambling. Set `start_time` 0.3–0.5 seconds before the exact sentence or action that creates immediate curiosity, tension, or laughter.
 2. **Tight Endings:** Cut `end_time` immediately after the punchline, reaction, or clutch play finishes. Never leave trailing silence.
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
-4. **Thai Gaming Slang Correction:** `faster-whisper` often mishears Thai/English gaming callouts. Fix transcription errors naturally (e.g., "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "ว้าวซ่า") without changing the speaker's personality.
-5. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve should apply a `120% punch-in zoom` (on funny faces or sudden reactions) or trigger a `whoosh/boom SFX`.
+4. **Thai Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). In `corrected_segments`, you MUST keep EVERY spoken transcript line inside `[start_time, end_time]` with its matching `start`/`end` timestamps and fix only the typos/slang. NEVER collapse multiple spoken lines into one summary line, and NEVER invent dialogue that was not spoken.
+5. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve should apply a `120% punch-in zoom` (on funny faces or sudden reactions) or trigger a `whoosh/boom SFX`. Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
 
 ### OUTPUT FORMAT (STRICT JSON ONLY):
 Return a valid JSON object matching this exact schema. Do not include markdown fences or conversational text outside the JSON.
@@ -274,19 +274,20 @@ def _build_pass2_content(
     clip_draft: dict[str, Any],
     keyframes: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Construct multimodal user content (text + 4 keyframe image_url parts) for Pass 2."""
+    """Construct multimodal user content (text + keyframe image_url parts) for Pass 2."""
     frame_desc = ", ".join(
         f"{int(kf['percentage'] * 100)}% at {kf['timestamp']:.2f}s" for kf in keyframes
     )
     instruction = (
         "PASS 2 VISUAL VERIFICATION:\n"
-        f"Inspect the 4 keyframes extracted from this candidate clip ({frame_desc}).\n"
+        f"Inspect the {len(keyframes)} keyframes extracted across this candidate clip ({frame_desc}).\n"
         "Verify whether the visuals show genuine high-retention action (killfeeds, clutch moments, "
         "intense gameplay, funny webcam facial reactions, or strong comedic timing).\n"
+        "Penalize static post-match scoreboards, setup menus, or idle screens (score below 5.0).\n"
         "Re-score `viral_score` honestly from 1 to 10 (discard-worthy clips score below 7.0), "
         "refine `edit_markers` (ZOOM_IN_120 / SFX_BOOM) to match the visual moments, "
-        "keep or tighten `start_time`/`end_time`, and return STRICT JSON ONLY with a single item "
-        "inside `selected_clips`.\n\n"
+        "keep ALL `corrected_segments` faithful line-by-line to what was actually spoken, "
+        "and return STRICT JSON ONLY with a single item inside `selected_clips`.\n\n"
         "PASS 1 CLIP DRAFT:\n"
         + json.dumps(clip_draft, ensure_ascii=False, indent=2)
     )
@@ -379,7 +380,7 @@ def _normalize_clip(
         )
     markers_clean.sort(key=lambda m: m["timestamp"])
 
-    corrected_clean: list[dict[str, Any]] = []
+    llm_segments: list[dict[str, Any]] = []
     for seg in raw_clip.get("corrected_segments") or []:
         if not isinstance(seg, dict):
             continue
@@ -391,19 +392,44 @@ def _normalize_clip(
             e_t = clamp(float(seg.get("end", end_time)), s_t + 0.1, end_time)
         except (TypeError, ValueError):
             continue
-        corrected_clean.append({"start": round(s_t, 3), "end": round(e_t, 3), "text": text})
+        llm_segments.append({"start": round(s_t, 3), "end": round(e_t, 3), "text": text})
 
-    if not corrected_clean:
-        # Fallback to original Whisper segments overlapping the clip window
-        for seg in transcript_segments:
-            if seg["end"] > start_time and seg["start"] < end_time and seg.get("text"):
-                corrected_clean.append(
-                    {
-                        "start": round(max(start_time, float(seg["start"])), 3),
-                        "end": round(min(end_time, float(seg["end"])), 3),
-                        "text": str(seg["text"]).strip(),
-                    }
-                )
+    # Anchor on real Whisper transcript segments so no spoken lines are ever dropped by the LLM
+    whisper_in_clip: list[dict[str, Any]] = []
+    for seg in transcript_segments:
+        if seg["end"] > start_time and seg["start"] < end_time and seg.get("text"):
+            w_s = round(max(start_time, float(seg["start"])), 3)
+            w_e = round(min(end_time, float(seg["end"])), 3)
+            if w_e > w_s + 0.05:
+                whisper_in_clip.append({"start": w_s, "end": w_e, "text": str(seg["text"]).strip()})
+
+    if whisper_in_clip:
+        corrected_clean: list[dict[str, Any]] = []
+        for wseg in whisper_in_clip:
+            ws, we = wseg["start"], wseg["end"]
+            w_dur = max(0.2, we - ws)
+            best_match = None
+            best_iou = 0.0
+            for lseg in llm_segments:
+                ls, le = lseg["start"], lseg["end"]
+                inter = max(0.0, min(we, le) - max(ws, ls))
+                if inter <= 0:
+                    continue
+                union = max(we, le) - min(ws, ls)
+                iou = inter / union if union > 0 else 0.0
+                # Reject coarse multi-line summary blocks from overwriting individual Whisper lines
+                l_dur = le - ls
+                if l_dur > max(6.0, w_dur * 2.5) and len(whisper_in_clip) > 1:
+                    continue
+                if iou > best_iou:
+                    best_iou = iou
+                    best_match = lseg
+            if best_match is not None and best_iou >= 0.45:
+                corrected_clean.append({"start": ws, "end": we, "text": best_match["text"]})
+            else:
+                corrected_clean.append(wseg)
+    else:
+        corrected_clean = llm_segments
     corrected_clean.sort(key=lambda s: s["start"])
 
     category = str(raw_clip.get("category", "intense_clutch")).strip() or "intense_clutch"
@@ -428,17 +454,21 @@ def filter_verified_clips(
     min_viral_score: float = 7.0,
     min_final_clips: int = 3,
     max_final_clips: int = 5,
+    min_acceptable_score: float = 5.0,
 ) -> list[dict[str, Any]]:
-    """Keep clips >= min_viral_score, ensuring up to min_final_clips remain if available."""
+    """Keep clips >= min_viral_score, ensuring up to min_final_clips >= min_acceptable_score remain."""
     ranked = sorted(clips, key=lambda c: float(c.get("viral_score", 0.0)), reverse=True)
     approved = [c for c in ranked if float(c.get("viral_score", 0.0)) >= min_viral_score]
 
     if len(approved) < min_final_clips:
         for clip in ranked:
-            if clip not in approved:
+            if clip not in approved and float(clip.get("viral_score", 0.0)) >= min_acceptable_score:
                 approved.append(clip)
             if len(approved) >= min_final_clips:
                 break
+
+    if not approved and ranked:
+        approved = [ranked[0]]
 
     final = approved[:max_final_clips]
     for idx, clip in enumerate(final, start=1):
@@ -480,7 +510,12 @@ def run_step2(
     )
 
     max_pass1 = int(ollama_cfg.get("max_pass1_clips", 5))
-    keyframe_pcts = [float(p) for p in ollama_cfg.get("keyframe_percentages", [0.0, 0.35, 0.70, 0.95])]
+    keyframe_pcts = [
+        float(p)
+        for p in ollama_cfg.get(
+            "keyframe_percentages", [0.04, 0.17, 0.31, 0.45, 0.59, 0.73, 0.87, 0.96]
+        )
+    ]
     keyframe_width = int(ollama_cfg.get("keyframe_width", 960))
     keyframes_root = run_dir / "keyframes"
 
@@ -552,6 +587,7 @@ def run_step2(
         min_viral_score=float(ollama_cfg.get("min_viral_score", 7.0)),
         min_final_clips=int(ollama_cfg.get("min_final_clips", 3)),
         max_final_clips=int(ollama_cfg.get("max_final_clips", 5)),
+        min_acceptable_score=float(ollama_cfg.get("min_acceptable_score", 5.0)),
     )
 
     output_payload = {

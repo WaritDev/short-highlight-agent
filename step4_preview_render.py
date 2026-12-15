@@ -11,10 +11,15 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
 from pipeline_utils import SubprocessError, load_config, run_command, setup_logger
+
+
+def _escape_filter_path(path_str: str) -> str:
+    return path_str.replace("\\", "/").replace(":", r"\:")
 
 
 def build_ffmpeg_filtergraph(
@@ -24,15 +29,19 @@ def build_ffmpeg_filtergraph(
     resolve_cfg: dict[str, Any],
     audio_cfg: dict[str, Any],
     ass_filename: str = "preview_burn.ass",
+    fonts_dir: str | None = None,
+    render_cfg: dict[str, Any] | None = None,
 ) -> str:
     """Construct the complete FFmpeg filter_complex script for 9:16 jump-cut + mastering + burn-in."""
     if not timeline_segments:
         raise ValueError("Cannot build filtergraph with empty timeline_segments.")
 
+    render_cfg = render_cfg or {}
     n_segs = len(timeline_segments)
     out_w = int(resolve_cfg.get("width", 1080))
     out_h = int(resolve_cfg.get("height", 1920))
     fps = int(resolve_cfg.get("fps", 60))
+    audio_sr = int(render_cfg.get("audio_sample_rate", 48000))
 
     mic_order = int(media_info.get("mic_audio_order", 0))
     game_order = media_info.get("game_audio_order")
@@ -41,7 +50,7 @@ def build_ffmpeg_filtergraph(
 
     lines: list[str] = []
 
-    # 1. Split video & audio streams cleanly for multi-segment trim+concat
+    # 1. Split video & audio streams cleanly for multi-segment trim+concat with edge afade
     if n_segs == 1:
         seg = timeline_segments[0]
         s, e = seg["source_start"], seg["source_end"]
@@ -63,12 +72,19 @@ def build_ffmpeg_filtergraph(
         g_cat_in: list[str] = []
         for i, seg in enumerate(timeline_segments):
             s, e = seg["source_start"], seg["source_end"]
+            seg_dur = max(0.05, float(e) - float(s))
+            fade_d = min(0.015, seg_dur * 0.15)
+            fade_out_st = max(0.0, seg_dur - fade_d)
+            afade = (
+                f",afade=t=in:st=0:d={fade_d:.3f},"
+                f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}"
+            )
             lines.append(f"[vin{i}]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[vseg{i}];")
-            lines.append(f"[min{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[mseg{i}];")
+            lines.append(f"[min{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{afade}[mseg{i}];")
             v_cat_in.append(f"[vseg{i}]")
             m_cat_in.append(f"[mseg{i}]")
             if has_game_track:
-                lines.append(f"[gin{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[gseg{i}];")
+                lines.append(f"[gin{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{afade}[gseg{i}];")
                 g_cat_in.append(f"[gseg{i}]")
 
         lines.append(f"{''.join(v_cat_in)}concat=n={n_segs}:v=1:a=0[vraw];")
@@ -78,9 +94,9 @@ def build_ffmpeg_filtergraph(
 
     # 2. Compose 9:16 vertical layout (Gameplay top + Webcam bottom, or Gameplay-only)
     mode = str(obs_layout.get("mode", "split_webcam"))
-    gp = obs_layout.get("gameplay_crop") or {"x": 420, "y": 0, "w": 1080, "h": 1080}
-    wc = obs_layout.get("webcam_crop") or {"x": 1420, "y": 780, "w": 480, "h": 270}
-    top_h = int(obs_layout.get("split_top_height", 1240))
+    gp = obs_layout.get("gameplay_crop") or {"x": 260, "y": 0, "w": 1080, "h": 1080}
+    wc = obs_layout.get("webcam_crop") or {"x": 1350, "y": 760, "w": 560, "h": 315}
+    top_h = int(obs_layout.get("split_top_height", 1260))
     bot_h = int(obs_layout.get("split_bottom_height", out_h - top_h))
 
     if mode == "split_webcam":
@@ -103,18 +119,21 @@ def build_ffmpeg_filtergraph(
             f"crop={out_w}:{out_h}[vlayout];"
         )
 
-    # 3. Normalize FPS and burn-in ASS hook banner + safe-zone karaoke subtitles
-    lines.append(f"[vlayout]fps={fps},ass={ass_filename},format=yuv420p[vout];")
+    # 3. Lock SAR 1:1, normalize FPS, and burn-in ASS hook banner + Kanit subtitles
+    ass_filter = f"ass={ass_filename}"
+    if fonts_dir:
+        ass_filter += f":fontsdir={_escape_filter_path(fonts_dir)}"
+    lines.append(f"[vlayout]setsar=1,fps={fps},{ass_filter},format=yuv420p[vout];")
 
-    # 4. Audio mastering on mic track (and optional attenuated game audio mix)
+    # 4. Audio mastering on mic track (and optional attenuated game audio mix) locked to 48kHz
     lines.append(
         "[mraw]highpass=f=80,"
         "acompressor=threshold=-18dB:ratio=3.5:attack=10:release=120,"
-        "loudnorm=I=-14:TP=-1.5:LRA=11[mmaster];"
+        f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample={audio_sr}[mmaster];"
     )
     if has_game_track:
         lines.append(
-            f"[graw]volume={game_mix_vol:.2f}[gatten];"
+            f"[graw]volume={game_mix_vol:.2f},aresample={audio_sr}[gatten];"
             "[mmaster][gatten]amix=inputs=2:duration=first:normalize=0,"
             "alimiter=limit=-1.0dB[aout]"
         )
@@ -136,14 +155,18 @@ def build_ffmpeg_render_command(
     """Build the FFmpeg command for h264_nvenc (or libx264 fallback) MP4 encoding."""
     audio_codec = str(render_cfg.get("audio_codec", "aac"))
     audio_bitrate = str(render_cfg.get("audio_bitrate", "192k"))
+    audio_sr = str(render_cfg.get("audio_sample_rate", 48000))
 
     if use_cpu_fallback:
         video_args = ["-c:v", "libx264", "-preset", "medium", "-crf", "21"]
     else:
         vcodec = str(render_cfg.get("video_codec", "h264_nvenc"))
         preset = str(render_cfg.get("nvenc_preset", "p5"))
-        cq = str(render_cfg.get("nvenc_cq", 23))
+        cq = str(render_cfg.get("nvenc_cq", 26))
         video_args = ["-c:v", vcodec, "-preset", preset, "-cq", cq, "-b:v", "0"]
+        max_bitrate = str(render_cfg.get("max_bitrate", "")).strip()
+        if max_bitrate:
+            video_args.extend(["-maxrate", max_bitrate, "-bufsize", "10M"])
 
     if filter_text is not None and len(filter_text) < 12000:
         filter_args = ["-filter_complex", filter_text]
@@ -167,6 +190,8 @@ def build_ffmpeg_render_command(
         audio_codec,
         "-b:a",
         audio_bitrate,
+        "-ar",
+        audio_sr,
         "-movflags",
         "+faststart",
         str(output_mp4),
@@ -199,6 +224,14 @@ def render_clip_preview(
     output_mp4 = output_dir / f"{package_name}.mp4"
 
     burn_ass = Path(package["burn_ass_path"])
+    fonts_path = config.get("resolved_paths", {}).get("fonts_dir")
+    fonts_dir_arg: str | None = None
+    if fonts_path and Path(fonts_path).is_dir():
+        try:
+            fonts_dir_arg = os.path.relpath(Path(fonts_path), package_dir).replace("\\", "/")
+        except ValueError:
+            fonts_dir_arg = str(Path(fonts_path).resolve())
+
     filter_script_path = package_dir / "render_filter.txt"
     filter_text = build_ffmpeg_filtergraph(
         timeline_segments=timeline_plan["timeline_segments"],
@@ -207,6 +240,8 @@ def render_clip_preview(
         resolve_cfg=resolve_cfg,
         audio_cfg=audio_cfg,
         ass_filename=burn_ass.name,
+        fonts_dir=fonts_dir_arg,
+        render_cfg=render_cfg,
     )
     filter_script_path.write_text(filter_text, encoding="utf-8")
 

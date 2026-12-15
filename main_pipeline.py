@@ -91,6 +91,7 @@ def send_telegram_delivery(
     telegram_cfg: dict[str, Any],
     media_info: dict[str, Any],
     clips: list[dict[str, Any]],
+    resolve_cfg: dict[str, Any] | None = None,
     logger: logging.Logger | None = None,
 ) -> bool:
     """Send the morning summary report and rendered 9:16 MP4 previews to Telegram."""
@@ -146,16 +147,36 @@ def send_telegram_delivery(
             ).raise_for_status()
             continue
 
+        resolve_cfg = resolve_cfg or {}
+        video_width = int(resolve_cfg.get("width", 1080))
+        video_height = int(resolve_cfg.get("height", 1920))
+        clip_duration = max(1, int(round(float(clip.get("duration", 0)))))
         hook_preview = (clip.get("hook_options") or [""])[0]
         caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
-        with mp4_path.open("rb") as fh:
-            resp = requests.post(
-                f"{api_base}/sendVideo",
-                data={"chat_id": chat_id, "caption": caption, "supports_streaming": "true"},
-                files={"video": (mp4_path.name, fh, "video/mp4")},
-                timeout=180,
-            )
-            resp.raise_for_status()
+        for attempt in range(2):
+            try:
+                with mp4_path.open("rb") as fh:
+                    resp = requests.post(
+                        f"{api_base}/sendVideo",
+                        data={
+                            "chat_id": chat_id,
+                            "caption": caption,
+                            "width": video_width,
+                            "height": video_height,
+                            "duration": clip_duration,
+                            "supports_streaming": "true",
+                        },
+                        files={"video": (mp4_path.name, fh, "video/mp4")},
+                        timeout=300,
+                    )
+                    resp.raise_for_status()
+                break
+            except Exception as exc:
+                if attempt == 0:
+                    if logger:
+                        logger.warning("Retrying Telegram sendVideo for %s after error: %s", mp4_path.name, exc)
+                else:
+                    raise
 
     if logger:
         logger.info("Telegram delivery completed for %d clips.", len(clips))
@@ -325,6 +346,7 @@ def run_pipeline(
                 telegram_cfg=config.get("telegram", {}),
                 media_info=step1_data["media_info"],
                 clips=clips_for_report,
+                resolve_cfg=config.get("resolve_export", {}),
                 logger=logger,
             )
         except Exception as exc:

@@ -536,13 +536,28 @@ def transcribe_audio_with_whisper(
             sr, wav_audio = _read_wav_mono_float32(wav_path)
             if sr == 16000:
                 audio_input = wav_audio
-        segments_iter, info = model.transcribe(
-            audio_input,
-            language=language,
-            word_timestamps=word_timestamps,
-            vad_filter=vad_filter,
-            beam_size=beam_size,
-        )
+        transcribe_kwargs: dict[str, Any] = {
+            "language": language,
+            "word_timestamps": word_timestamps,
+            "vad_filter": vad_filter,
+            "beam_size": beam_size,
+        }
+        if "condition_on_previous_text" in whisper_cfg:
+            transcribe_kwargs["condition_on_previous_text"] = bool(
+                whisper_cfg["condition_on_previous_text"]
+            )
+        if whisper_cfg.get("hallucination_silence_threshold") is not None:
+            transcribe_kwargs["hallucination_silence_threshold"] = float(
+                whisper_cfg["hallucination_silence_threshold"]
+            )
+        if whisper_cfg.get("initial_prompt"):
+            transcribe_kwargs["initial_prompt"] = str(whisper_cfg["initial_prompt"])
+        if whisper_cfg.get("hotwords"):
+            transcribe_kwargs["hotwords"] = str(whisper_cfg["hotwords"])
+        if isinstance(whisper_cfg.get("vad_parameters"), dict):
+            transcribe_kwargs["vad_parameters"] = whisper_cfg["vad_parameters"]
+
+        segments_iter, info = model.transcribe(audio_input, **transcribe_kwargs)
         if logger:
             logger.info(
                 "Transcribing audio (detected_language=%s, prob=%.2f)...",

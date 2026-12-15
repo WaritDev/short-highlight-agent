@@ -47,28 +47,21 @@ def _collect_active_intervals(
     silence_threshold: float,
     speech_pad: float,
     fps: int,
+    min_keep_seconds: float = 1.5,
 ) -> list[tuple[float, float]]:
-    """Compute keep-intervals within [start_time, end_time], cutting silences > silence_threshold."""
+    """Compute keep-intervals within [start_time, end_time], cutting only long silences > silence_threshold."""
     clip_start = float(clip["start_time"])
     clip_end = float(clip["end_time"])
 
     raw_spans: list[tuple[float, float]] = []
-    # Prefer Whisper word-level intervals for tight dead-air removal
+    # Use full Whisper segment spans so intra-sentence breathing pauses are never chopped
     for seg in transcript_segments:
         if seg["end"] <= clip_start or seg["start"] >= clip_end:
             continue
-        words = seg.get("words") or []
-        if words:
-            for w in words:
-                ws = clamp(float(w["start"]), clip_start, clip_end)
-                we = clamp(float(w["end"]), clip_start, clip_end)
-                if we > ws:
-                    raw_spans.append((ws, we))
-        else:
-            ss = clamp(float(seg["start"]), clip_start, clip_end)
-            se = clamp(float(seg["end"]), clip_start, clip_end)
-            if se > ss:
-                raw_spans.append((ss, se))
+        ss = clamp(float(seg["start"]), clip_start, clip_end)
+        se = clamp(float(seg["end"]), clip_start, clip_end)
+        if se > ss:
+            raw_spans.append((ss, se))
 
     # Fallback to LLM corrected_segments if Whisper segments weren't supplied
     if not raw_spans:
@@ -81,7 +74,7 @@ def _collect_active_intervals(
     # Preserve moments around edit_markers (e.g. silent facial reactions / SFX hits)
     for mk in clip.get("edit_markers") or []:
         ts = clamp(float(mk["timestamp"]), clip_start, clip_end)
-        raw_spans.append((max(clip_start, ts - 0.45), min(clip_end, ts + 0.45)))
+        raw_spans.append((max(clip_start, ts - 0.65), min(clip_end, ts + 0.65)))
 
     if not raw_spans:
         return [(quantize_seconds(clip_start, fps), quantize_seconds(clip_end, fps))]
@@ -98,10 +91,22 @@ def _collect_active_intervals(
         else:
             merged.append([s, e])
 
+    # Avoid choppy short fragments by expanding or bridging slices < min_keep_seconds
+    smoothed: list[list[float]] = []
+    for s, e in merged:
+        if (e - s) < min_keep_seconds:
+            extra = (min_keep_seconds - (e - s)) / 2.0
+            s = max(clip_start, s - extra)
+            e = min(clip_end, e + extra)
+        if smoothed and (s - smoothed[-1][1]) <= max(0.35, silence_threshold * 0.5):
+            smoothed[-1][1] = max(smoothed[-1][1], e)
+        else:
+            smoothed.append([s, e])
+
     # Quantize to frames and drop degenerate/zero-frame slices
     quantized: list[tuple[float, float]] = []
     min_frame_dur = 1.0 / float(fps)
-    for s, e in merged:
+    for s, e in smoothed:
         qs = quantize_seconds(s, fps)
         qe = quantize_seconds(e, fps)
         if qe - qs >= min_frame_dur * 3:
@@ -152,6 +157,21 @@ def _merge_thai_combining_tokens(tokens: list[dict[str, Any]]) -> list[dict[str,
     return merged
 
 
+def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.14) -> list[dict[str, Any]]:
+    """Group micro-duration Thai syllable tokens so word highlights stay smooth and readable."""
+    if not tokens:
+        return []
+    coalesced: list[dict[str, Any]] = []
+    for tok in tokens:
+        if coalesced and (coalesced[-1]["end"] - coalesced[-1]["start"]) < min_dur:
+            sep = "" if (not tok["text"].isascii() or not coalesced[-1]["text"].isascii()) else " "
+            coalesced[-1]["text"] = f"{coalesced[-1]['text']}{sep}{tok['text']}".strip()
+            coalesced[-1]["end"] = max(coalesced[-1]["end"], tok["end"])
+        else:
+            coalesced.append(dict(tok))
+    return coalesced
+
+
 def _build_timeline_subtitles(
     clip: dict[str, Any],
     timeline_segments: list[dict[str, Any]],
@@ -186,15 +206,17 @@ def _build_timeline_subtitles(
 
     phrases: list[dict[str, Any]] = []
 
-    # Teaser phrase (if words overlap the cold open)
+    # Teaser phrase (only include intelligible phrases, avoiding cut fragments like "ST")
     teaser_words = [w for w in mapped_words if w.get("is_teaser")]
-    if teaser_words:
+    teaser_text = " ".join(w["text"] for w in teaser_words).strip()
+    if teaser_words and len(teaser_text) >= 4:
+        teaser_clean = _coalesce_short_words(teaser_words)
         phrases.append(
             {
-                "start": round(teaser_words[0]["start"], 3),
-                "end": round(teaser_words[-1]["end"], 3),
-                "text": " ".join(w["text"] for w in teaser_words).strip(),
-                "words": teaser_words,
+                "start": round(teaser_clean[0]["start"], 3),
+                "end": round(teaser_clean[-1]["end"], 3),
+                "text": " ".join(w["text"] for w in teaser_clean).strip(),
+                "words": teaser_clean,
             }
         )
 
@@ -236,12 +258,12 @@ def _build_timeline_subtitles(
                     aligned.append({"start": cursor, "end": cursor + dur, "text": tok})
                     cursor += dur
 
-            aligned = _merge_thai_combining_tokens(aligned)
-            # Chunk long lines into short readable 9:16 subtitle bursts (<= 26 chars per cue)
+            aligned = _coalesce_short_words(_merge_thai_combining_tokens(aligned))
+            # Chunk long lines into short readable 9:16 subtitle bursts (<= 24 chars per cue)
             bucket: list[dict[str, Any]] = []
             bucket_chars = 0
             for item in aligned:
-                if bucket and (bucket_chars + len(item["text"]) > 26 or len(bucket) >= 5):
+                if bucket and (bucket_chars + len(item["text"]) > 24 or len(bucket) >= 4):
                     phrases.append(
                         {
                             "start": round(bucket[0]["start"], 3),
@@ -300,8 +322,9 @@ def build_timeline_plan(
 ) -> dict[str, Any]:
     """Build the complete frame-quantized timeline edit plan (teaser + jump-cuts + markers + subs)."""
     fps = int(resolve_cfg.get("fps", 60))
-    silence_threshold = float(resolve_cfg.get("silence_cut_threshold_seconds", 0.35))
-    speech_pad = float(resolve_cfg.get("speech_pad_seconds", 0.10))
+    silence_threshold = float(resolve_cfg.get("silence_cut_threshold_seconds", 1.5))
+    speech_pad = float(resolve_cfg.get("speech_pad_seconds", 0.25))
+    min_keep = float(resolve_cfg.get("min_keep_segment_seconds", 1.5))
     enable_teaser = bool(resolve_cfg.get("enable_teaser_cold_open", True))
 
     keep_intervals = _collect_active_intervals(
@@ -310,6 +333,7 @@ def build_timeline_plan(
         silence_threshold=silence_threshold,
         speech_pad=speech_pad,
         fps=fps,
+        min_keep_seconds=min_keep,
     )
 
     timeline_segments: list[dict[str, Any]] = []
@@ -431,15 +455,19 @@ def generate_ass_content(
     hook_title: str | None = None,
     total_duration: float = 0.0,
 ) -> str:
-    """Generate styled ASS word-pop subtitles inside TikTok/Shorts safe zone (optional top HookBanner)."""
+    """Generate modern TikTok/Shorts ASS word-pop subtitles inside safe zone (optional floating HookBanner)."""
     width = int(resolve_cfg.get("width", 1080))
     height = int(resolve_cfg.get("height", 1920))
-    font_name = str(render_cfg.get("font_name", "Tahoma"))
-    sub_size = int(render_cfg.get("subtitle_font_size", 64))
-    sub_margin_v = int(render_cfg.get("subtitle_margin_v", 420))
-    hook_size = int(render_cfg.get("hook_font_size", 56))
-    hook_margin_v = int(render_cfg.get("hook_margin_v", 160))
+    font_name = str(render_cfg.get("font_name", "Kanit"))
+    sub_size = int(render_cfg.get("subtitle_font_size", 68))
+    sub_margin_v = int(render_cfg.get("subtitle_margin_v", 400))
+    hook_size = int(render_cfg.get("hook_font_size", 54))
+    hook_margin_v = int(render_cfg.get("hook_margin_v", 145))
 
+    # ASS color format is &HAABBGGRR:
+    # - Base subtitle: Crisp White (&H00FFFFFF) with Charcoal Outline (&H00121212) & Soft Shadow (&H96000000)
+    # - Active highlight: Warm Amber-Gold (&H0048D1FF == #FFD148)
+    # - Top Hook: Floating Warm Gold/White bold text with clean thick outline (no harsh black box)
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -451,10 +479,10 @@ def generate_ass_content(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,5,2,2,60,60,{sub_margin_v},1\n"
-        f"Style: HookBanner,{font_name},{hook_size},&H0000FFFF,&H00FFFFFF,&H00000000,&HC0000000,"
-        f"-1,0,0,0,100,100,0,0,3,14,0,8,70,70,{hook_margin_v},1\n\n"
+        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,&H0048D1FF,&H00121212,&H96000000,"
+        f"-1,0,0,0,100,100,1,0,1,5.5,3,2,70,70,{sub_margin_v},1\n"
+        f"Style: HookBanner,{font_name},{hook_size},&H0050E0FF,&H00FFFFFF,&H00101010,&HA0000000,"
+        f"-1,0,0,0,100,100,1,0,1,7,4,8,80,80,{hook_margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -474,20 +502,20 @@ def generate_ass_content(
             events.append(f"Dialogue: 1,{s},{e},KaraokeWord,,0,0,0,,{_escape_ass_text(cue['text'])}")
             continue
 
-        # Emit per-word active highlight lines so each spoken word pops in bright yellow
+        # Emit smooth per-chunk active highlight lines in Warm Gold (#FFD148)
         for active_idx, active_w in enumerate(words):
             w_start = float(active_w["start"])
             if active_idx + 1 < len(words):
-                w_end = max(w_start + 0.05, float(words[active_idx + 1]["start"]))
+                w_end = max(w_start + 0.08, float(words[active_idx + 1]["start"]))
             else:
-                w_end = max(w_start + 0.08, float(active_w["end"]))
+                w_end = max(w_start + 0.12, float(active_w["end"]))
 
             rendered_tokens: list[str] = []
             for j, tok in enumerate(words):
                 clean_tok = _escape_ass_text(tok["text"])
                 if j == active_idx:
                     rendered_tokens.append(
-                        r"{\c&H0000FFFF&\fscx114\fscy114\t(0,80,\fscx100\fscy100)}"
+                        r"{\c&H0048D1FF&\fscx108\fscy108\t(0,90,\fscx100\fscy100)}"
                         + clean_tok
                         + r"{\c&H00FFFFFF&\fscx100\fscy100}"
                     )

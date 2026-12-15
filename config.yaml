@@ -10,6 +10,7 @@ paths:
   output_shorts_dir: "./streams_data/Output_Shorts"
   history_file: "./streams_data/processed_history.json"
   log_dir: "./logs"
+  fonts_dir: "./fonts"
   system_prompt_file: "./prompts/gemma4_editor_system.txt"
 
   # Optional custom binary paths if ffmpeg/ffprobe are not on PATH
@@ -36,13 +37,20 @@ audio:
   min_spike_distance_seconds: 8.0
 
 whisper:
+  # large-v3-turbo + initial_prompt gives fast (~15-20x realtime) transcription with gaming terms
   model_size: "large-v3-turbo"
   device: "cuda"
   compute_type: "float16"
   language: "th"
   word_timestamps: true
   vad_filter: true
-  beam_size: 5
+  vad_parameters:
+    min_silence_duration_ms: 700
+    speech_pad_ms: 250
+  condition_on_previous_text: false
+  hallucination_silence_threshold: 1.5
+  initial_prompt: "สตรีมเมอร์ไทยเล่นเกม Valorant: แตกหนึ่ง โลว์แล้ว คัฟเวอร์ ชุบหน่อย ตีป้อม สไปค์ มิด เอ บี ฟลอว์เลส คลัทช์ เอซ เอ็มวีพี สตรีมเมอร์ คิล โค้ช"
+  beam_size: 3
   # Candidate generation bounds (Step 2 pre-selection)
   min_candidates: 8
   max_candidates: 12
@@ -60,8 +68,9 @@ ollama:
   min_final_clips: 3
   max_final_clips: 5
   min_viral_score: 7.0
-  # Keyframe percentages for Pass 2 multimodal verification
-  keyframe_percentages: [0.0, 0.35, 0.70, 0.95]
+  min_acceptable_score: 5.0
+  # 8 keyframes across the clip so Pass 2 sees full gameplay progression & facial reactions
+  keyframe_percentages: [0.04, 0.17, 0.31, 0.45, 0.59, 0.73, 0.87, 0.96]
   keyframe_width: 960
   unload_after_use: true
 
@@ -71,42 +80,47 @@ obs_layout:
   source_height: 1080
   # Layout mode: "split_webcam" (V1 gameplay top + V2 webcam bottom) or "gameplay_only"
   mode: "split_webcam"
-  # Gameplay crop region from 1920x1080 source (center 4:3 / 9:10 region or full 16:9)
+  # Gameplay crop shifted left (x=260..1340) so bottom-right webcam never bleeds into gameplay
   gameplay_crop:
-    x: 420
+    x: 260
     y: 0
     w: 1080
     h: 1080
-  # Webcam crop region from 1920x1080 source (default: bottom-right 480x270 webcam box)
+  # Webcam crop framing the bottom-right camera cleanly without clipping head/shoulders
   webcam_crop:
-    x: 1420
-    y: 780
-    w: 480
-    h: 270
+    x: 1350
+    y: 760
+    w: 560
+    h: 315
   # Vertical 9:16 split geometry inside 1080x1920 output
-  split_top_height: 1240
-  split_bottom_height: 680
+  split_top_height: 1260
+  split_bottom_height: 660
 
 resolve_export:
   width: 1080
   height: 1920
   fps: 60
-  silence_cut_threshold_seconds: 0.35
-  speech_pad_seconds: 0.10
+  # Only cut true dead air > 1.5s so speech & game audio stay continuous and natural
+  silence_cut_threshold_seconds: 1.5
+  speech_pad_seconds: 0.25
+  min_keep_segment_seconds: 1.5
   enable_teaser_cold_open: true
 
 render:
   video_codec: "h264_nvenc"
   nvenc_preset: "p5"
-  nvenc_cq: 23
+  nvenc_cq: 26
+  max_bitrate: "5M"
   audio_codec: "aac"
   audio_bitrate: "192k"
-  # Safe-zone subtitle & hook styling (1080x1920 PlayRes)
-  font_name: "Tahoma"
-  subtitle_font_size: 64
-  subtitle_margin_v: 420
-  hook_font_size: 56
-  hook_margin_v: 160
+  audio_sample_rate: 48000
+  audio_crossfade_seconds: 0.025
+  # Modern Kanit Bold styling in TikTok/Shorts safe zone (1080x1920 PlayRes)
+  font_name: "Kanit"
+  subtitle_font_size: 68
+  subtitle_margin_v: 400
+  hook_font_size: 54
+  hook_margin_v: 145
   # Optional fallback to libx264 if NVENC is unavailable
   allow_cpu_fallback: false
 
