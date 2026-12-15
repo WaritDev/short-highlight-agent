@@ -12,6 +12,8 @@ scipy>=1.13.0
 
 # Speech Recognition (CUDA 12.x/13.x; RTX 50-series Blackwell supports cu130 / cu128)
 faster-whisper>=1.1.0
+nvidia-cublas-cu12; sys_platform == "win32"
+nvidia-cudnn-cu12; sys_platform == "win32"
 # Install PyTorch CUDA build matching your GPU/driver (e.g. RTX 5060 Ti):
 # pip install torch --index-url https://download.pytorch.org/whl/cu130
 torch>=2.7.0

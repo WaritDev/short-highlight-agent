@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -296,21 +298,14 @@ def extract_mic_wav(
     return output_wav
 
 
-def detect_audio_spikes(
-    wav_path: Path,
-    window_seconds: float = 0.5,
-    prominence_db: float = 8.5,
-    min_distance_seconds: float = 8.0,
-    logger: logging.Logger | None = None,
-) -> dict[str, Any]:
-    """Analyze mic_clean.wav with numpy/scipy to detect dB spikes (laughter, screaming, hype)."""
+def _read_wav_mono_float32(wav_path: Path) -> tuple[int, Any]:
+    """Read a WAV file into normalized mono float32 numpy samples in [-1.0, 1.0]."""
     import numpy as np  # type: ignore
     from scipy.io import wavfile  # type: ignore
-    from scipy.signal import find_peaks  # type: ignore
 
     sample_rate, data = wavfile.read(str(wav_path))
     if data.size == 0:
-        return {"baseline_db": -60.0, "window_seconds": window_seconds, "db_series": [], "spikes": []}
+        return int(sample_rate), np.zeros(0, dtype=np.float32)
 
     if data.ndim > 1:
         data = data[:, 0]
@@ -320,6 +315,23 @@ def detect_audio_spikes(
         audio = data.astype(np.float32) / max_val
     else:
         audio = data.astype(np.float32)
+    return int(sample_rate), audio
+
+
+def detect_audio_spikes(
+    wav_path: Path,
+    window_seconds: float = 0.5,
+    prominence_db: float = 8.5,
+    min_distance_seconds: float = 8.0,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Analyze mic_clean.wav with numpy/scipy to detect dB spikes (laughter, screaming, hype)."""
+    import numpy as np  # type: ignore
+    from scipy.signal import find_peaks  # type: ignore
+
+    sample_rate, audio = _read_wav_mono_float32(wav_path)
+    if audio.size == 0:
+        return {"baseline_db": -60.0, "window_seconds": window_seconds, "db_series": [], "spikes": []}
 
     window_samples = max(1, int(sample_rate * window_seconds))
     usable_len = (len(audio) // window_samples) * window_samples
@@ -469,12 +481,35 @@ def load_chat_bursts(video_path: Path, window_seconds: float = 10.0) -> list[dic
     ]
 
 
+_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _register_windows_cuda_dll_dirs() -> None:
+    """Register venv nvidia/*/bin and torch/lib DLL folders so ctranslate2 finds cublas64_12.dll."""
+    if os.name != "nt" or not hasattr(os, "add_dll_directory"):
+        return
+    site_pkgs = Path(sys.prefix) / "Lib" / "site-packages"
+    candidate_dirs = list((site_pkgs / "nvidia").glob("*/bin")) + [site_pkgs / "torch" / "lib"]
+    current_path = os.environ.get("PATH", "")
+    for dll_dir in candidate_dirs:
+        if dll_dir.is_dir():
+            dir_str = str(dll_dir)
+            if dir_str not in current_path:
+                os.environ["PATH"] = dir_str + os.pathsep + os.environ.get("PATH", "")
+                current_path = os.environ["PATH"]
+            try:
+                _DLL_DIR_HANDLES.append(os.add_dll_directory(dir_str))
+            except OSError:
+                pass
+
+
 def transcribe_audio_with_whisper(
     wav_path: Path,
     whisper_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
 ) -> list[dict[str, Any]]:
     """Run faster-whisper with word timestamps and immediately release CUDA VRAM afterward."""
+    _register_windows_cuda_dll_dirs()
     from faster_whisper import WhisperModel  # type: ignore
 
     model_size = str(whisper_cfg.get("model_size", "large-v3-turbo"))
@@ -496,8 +531,13 @@ def transcribe_audio_with_whisper(
     model = WhisperModel(model_size, device=device, compute_type=compute_type)
     segments_out: list[dict[str, Any]] = []
     try:
+        audio_input: Any = str(wav_path)
+        if wav_path.exists():
+            sr, wav_audio = _read_wav_mono_float32(wav_path)
+            if sr == 16000:
+                audio_input = wav_audio
         segments_iter, info = model.transcribe(
-            str(wav_path),
+            audio_input,
             language=language,
             word_timestamps=word_timestamps,
             vad_filter=vad_filter,
