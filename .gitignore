@@ -7,6 +7,7 @@ venv/
 
 # Secrets & local runtime data
 .env
+.agent/
 logs/
 streams_data/
 *.log
