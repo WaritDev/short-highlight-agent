@@ -1,0 +1,20 @@
+# Core pipeline dependencies (Python 3.11 / 3.12 recommended)
+# Target Hardware: Windows 11 / WSL2 with NVIDIA RTX 5060 Ti 16GB VRAM
+
+# Configuration & HTTP
+PyYAML>=6.0.1
+requests>=2.32.0
+python-dotenv>=1.0.1
+
+# Audio Analysis & Signal Processing
+numpy>=1.26.4,<2.3.0
+scipy>=1.13.0
+
+# Speech Recognition (CUDA 12.x / cuDNN 9.x)
+faster-whisper>=1.1.0
+# Install PyTorch CUDA build matching your driver, e.g.:
+# pip install torch --index-url https://download.pytorch.org/whl/cu124
+torch>=2.4.0
+
+# Optional development & testing
+pytest>=8.2.0

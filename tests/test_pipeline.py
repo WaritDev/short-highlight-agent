@@ -1,0 +1,763 @@
+"""Automated unit and integration tests for the Viral Stream Highlight Editor pipeline."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import tempfile
+import types
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from unittest import mock
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import main_pipeline
+import pipeline_utils
+import step1_audio_transcribe
+import step2_llm_curator
+import step3_resolve_exporter
+import step4_preview_render
+from scripts.calc_webcam_crop import compute_webcam_crop
+
+
+def _make_test_config(tmp_dir: Path) -> dict:
+    videos_dir = tmp_dir / "Videos"
+    workspace_dir = tmp_dir / "Workspace"
+    resolve_dir = tmp_dir / "Resolve_Imports"
+    output_dir = tmp_dir / "Output_Shorts"
+    history_file = tmp_dir / "processed_history.json"
+    log_dir = tmp_dir / "logs"
+
+    for d in (videos_dir, workspace_dir, resolve_dir, output_dir, log_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    return {
+        "paths": {
+            "ffmpeg_bin": "ffmpeg",
+            "ffprobe_bin": "ffprobe",
+        },
+        "resolved_paths": {
+            "raw_videos_dir": videos_dir,
+            "workspace_dir": workspace_dir,
+            "resolve_imports_dir": resolve_dir,
+            "output_shorts_dir": output_dir,
+            "history_file": history_file,
+            "log_dir": log_dir,
+            "system_prompt_file": PROJECT_ROOT / "prompts" / "gemma4_editor_system.txt",
+        },
+        "ingestion": {
+            "extensions": [".mkv", ".mp4"],
+            "lookback_hours": 18,
+            "lock_check_seconds": 0,
+            "lock_poll_interval_seconds": 1,
+        },
+        "audio": {
+            "mic_track": 2,
+            "game_track": 3,
+            "sample_rate": 16000,
+            "game_mix_volume": 0.35,
+            "spike_window_seconds": 0.5,
+            "spike_prominence_db": 8.5,
+            "min_spike_distance_seconds": 8.0,
+        },
+        "whisper": {
+            "model_size": "large-v3-turbo",
+            "device": "cuda",
+            "compute_type": "float16",
+            "language": "th",
+            "word_timestamps": True,
+            "vad_filter": True,
+            "beam_size": 5,
+            "min_candidates": 2,
+            "max_candidates": 12,
+            "min_clip_seconds": 25.0,
+            "max_clip_seconds": 75.0,
+            "merge_gap_seconds": 12.0,
+        },
+        "ollama": {
+            "base_url": "http://127.0.0.1:11434/v1",
+            "model": "gemma4:12b",
+            "context_length": 32768,
+            "temperature": 0.2,
+            "timeout_seconds": 60,
+            "max_pass1_clips": 5,
+            "min_final_clips": 3,
+            "max_final_clips": 5,
+            "min_viral_score": 7.0,
+            "keyframe_percentages": [0.0, 0.35, 0.70, 0.95],
+            "keyframe_width": 960,
+            "unload_after_use": True,
+        },
+        "obs_layout": {
+            "source_width": 1920,
+            "source_height": 1080,
+            "mode": "split_webcam",
+            "gameplay_crop": {"x": 420, "y": 0, "w": 1080, "h": 1080},
+            "webcam_crop": {"x": 1420, "y": 780, "w": 480, "h": 270},
+            "split_top_height": 1240,
+            "split_bottom_height": 680,
+        },
+        "resolve_export": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 60,
+            "silence_cut_threshold_seconds": 0.35,
+            "speech_pad_seconds": 0.10,
+            "enable_teaser_cold_open": True,
+        },
+        "render": {
+            "video_codec": "h264_nvenc",
+            "nvenc_preset": "p5",
+            "nvenc_cq": 23,
+            "audio_codec": "aac",
+            "audio_bitrate": "192k",
+            "font_name": "Tahoma",
+            "subtitle_font_size": 64,
+            "subtitle_margin_v": 420,
+            "hook_font_size": 56,
+            "hook_margin_v": 160,
+            "allow_cpu_fallback": True,
+        },
+        "telegram": {
+            "enabled": True,
+            "bot_token": "test_token",
+            "chat_id": "12345",
+            "max_upload_mb": 48.0,
+        },
+        "cleanup": {
+            "enabled": True,
+            "retention_days": 7,
+            "dry_run": False,
+        },
+    }
+
+
+class TestPipelineUtils(unittest.TestCase):
+    def test_windows_wsl_path_mapping(self) -> None:
+        self.assertEqual(
+            pipeline_utils.windows_to_wsl_path(r"D:\Streams\Workspace\clip.mp4"),
+            "/mnt/d/Streams/Workspace/clip.mp4",
+        )
+        self.assertEqual(
+            pipeline_utils.wsl_to_windows_path("/mnt/c/Users/ohm/Videos/live stream.mkv"),
+            "C:/Users/ohm/Videos/live stream.mkv",
+        )
+        uri = pipeline_utils.to_windows_file_uri("/mnt/c/Users/ohm/Videos/live stream.mkv")
+        self.assertEqual(uri, "file:///C:/Users/ohm/Videos/live%20stream.mkv")
+
+    def test_history_tracking_and_size_verification(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vid = tmp / "stream.mkv"
+            vid.write_bytes(b"1234567890")
+            hist_path = tmp / "processed_history.json"
+
+            hist = pipeline_utils.load_history(hist_path)
+            self.assertFalse(pipeline_utils.is_video_processed(hist, vid))
+
+            pipeline_utils.record_processed_video(hist_path, vid, "run_01", 3, ["out.mp4"])
+            hist = pipeline_utils.load_history(hist_path)
+            self.assertTrue(pipeline_utils.is_video_processed(hist, vid))
+
+            # If file size changed (e.g., overwritten), history should not falsely match
+            vid.write_bytes(b"12345")
+            self.assertFalse(pipeline_utils.is_video_processed(hist, vid))
+
+    def test_load_json_config_with_dotenv_override(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / ".env").write_text("TELEGRAM_BOT_TOKEN=secret_from_env\n", encoding="utf-8")
+            cfg_file = tmp / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "paths": {
+                            "raw_videos_dir": "./videos",
+                            "workspace_dir": "./ws",
+                        },
+                        "telegram": {"bot_token": ""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+                cfg = pipeline_utils.load_config(cfg_file)
+                self.assertEqual(cfg["telegram"]["bot_token"], "secret_from_env")
+                self.assertEqual(cfg["resolved_paths"]["workspace_dir"], (tmp / "ws").resolve())
+
+
+class TestStep1AudioTranscribe(unittest.TestCase):
+    def test_file_lock_check_detects_growing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            vid = tmp / "recording.mkv"
+            vid.write_bytes(b"abc")
+
+            self.assertTrue(step1_audio_transcribe.is_file_unlocked(vid, lock_check_seconds=0))
+
+            # Simulate OBS actively writing bytes during the stability poll
+            def append_during_sleep(_seconds: float) -> None:
+                with vid.open("ab") as fh:
+                    fh.write(b"more_obs_stream_bytes")
+
+            with mock.patch("time.sleep", side_effect=append_during_sleep):
+                self.assertFalse(
+                    step1_audio_transcribe.is_file_unlocked(
+                        vid, lock_check_seconds=10.0, poll_interval_seconds=5.0
+                    )
+                )
+
+    def test_probe_media_multitrack_vs_singletrack(self) -> None:
+        multitrack_json = {
+            "format": {"duration": "300.5"},
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1080, "avg_frame_rate": "60/1"},
+                {"codec_type": "audio", "index": 1, "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+                {"codec_type": "audio", "index": 2, "codec_name": "aac", "channels": 1, "sample_rate": "48000"},
+                {"codec_type": "audio", "index": 3, "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+            ],
+        }
+        singletrack_json = {
+            "format": {"duration": "120.0"},
+            "streams": [
+                {"codec_type": "video", "width": 1920, "height": 1080, "avg_frame_rate": "60/1"},
+                {"codec_type": "audio", "index": 1, "codec_name": "aac", "channels": 2, "sample_rate": "48000"},
+            ],
+        }
+
+        with mock.patch(
+            "step1_audio_transcribe.run_command",
+            return_value=mock.Mock(stdout=json.dumps(multitrack_json)),
+        ):
+            info = step1_audio_transcribe.probe_media(
+                Path("test.mkv"), audio_cfg={"mic_track": 2, "game_track": 3}
+            )
+            self.assertTrue(info["is_multitrack"])
+            self.assertEqual(info["mic_audio_order"], 1)  # 0-based track 2
+            self.assertEqual(info["game_audio_order"], 2)  # 0-based track 3
+
+        with mock.patch(
+            "step1_audio_transcribe.run_command",
+            return_value=mock.Mock(stdout=json.dumps(singletrack_json)),
+        ):
+            info_single = step1_audio_transcribe.probe_media(
+                Path("single.mp4"), audio_cfg={"mic_track": 2, "game_track": 3}
+            )
+            self.assertFalse(info_single["is_multitrack"])
+            self.assertEqual(info_single["mic_audio_order"], 0)
+            self.assertIsNone(info_single["game_audio_order"])
+
+    def test_whisper_transcription_and_vram_cleanup(self) -> None:
+        fake_word = types.SimpleNamespace(start=1.0, end=1.4, word="แตกหนึ่ง", probability=0.95)
+        fake_seg = types.SimpleNamespace(start=1.0, end=2.5, text="แตกหนึ่ง สวยพี่", words=[fake_word])
+        fake_info = types.SimpleNamespace(language="th", language_probability=0.99)
+
+        fake_model_instance = mock.Mock()
+        fake_model_instance.transcribe.return_value = (iter([fake_seg]), fake_info)
+        fake_whisper_mod = types.SimpleNamespace(
+            WhisperModel=mock.Mock(return_value=fake_model_instance)
+        )
+
+        with mock.patch.dict(sys.modules, {"faster_whisper": fake_whisper_mod}):
+            with mock.patch("step1_audio_transcribe.release_cuda_memory") as release_mock:
+                segments = step1_audio_transcribe.transcribe_audio_with_whisper(
+                    Path("mic_clean.wav"),
+                    whisper_cfg={"model_size": "large-v3-turbo", "compute_type": "float16", "language": "th"},
+                )
+
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0]["text"], "แตกหนึ่ง สวยพี่")
+        self.assertEqual(segments[0]["words"][0]["word"], "แตกหนึ่ง")
+        fake_whisper_mod.WhisperModel.assert_called_once_with(
+            "large-v3-turbo", device="cuda", compute_type="float16"
+        )
+        release_mock.assert_called_once()
+
+    def test_build_candidate_windows_bounds_and_markers(self) -> None:
+        transcript = [
+            {"start": 10.0, "end": 14.0, "text": "เฮ้ยมาแล้วว", "words": []},
+            {"start": 14.5, "end": 18.0, "text": "โลว์แล้ว ยิงเลย", "words": []},
+            {"start": 20.0, "end": 25.0, "text": "แตกหนึ่ง ชุบหน่อย", "words": []},
+            {"start": 120.0, "end": 135.0, "text": "ตีป้อมเลยเพื่อน", "words": []},
+        ]
+        spikes = {
+            "baseline_db": -35.0,
+            "window_seconds": 0.5,
+            "db_series": [-35.0] * 400,
+            "spikes": [
+                {"time": 16.0, "db": -12.0, "prominence": 23.0, "relative_db": 23.0},
+                {"time": 125.0, "db": -15.0, "prominence": 20.0, "relative_db": 20.0},
+            ],
+        }
+        markers = [{"time": 16.5, "note": "CLUTCH"}]
+        cands = step1_audio_transcribe.build_candidate_windows(
+            transcript_segments=transcript,
+            spike_result=spikes,
+            video_duration=200.0,
+            obs_markers=markers,
+            min_candidates=2,
+            max_candidates=8,
+            min_clip_sec=25.0,
+            max_clip_sec=75.0,
+        )
+        self.assertGreaterEqual(len(cands), 2)
+        for cand in cands:
+            self.assertGreaterEqual(cand["duration"], 25.0)
+            self.assertLessEqual(cand["duration"], 75.0)
+        self.assertEqual(cands[0]["obs_markers"], markers)
+
+
+class TestStep2LlmCurator(unittest.TestCase):
+    def test_extract_json_payload_handles_fences_and_trailing_commas(self) -> None:
+        raw = 'Here is the output:\n```json\n{"selected_clips": [{"clip_id": "clip_01",}],}\n```'
+        parsed = step2_llm_curator.extract_json_payload(raw)
+        self.assertEqual(parsed["selected_clips"][0]["clip_id"], "clip_01")
+
+    def test_filter_verified_clips_threshold_and_fallback(self) -> None:
+        clips_high = [
+            {"clip_id": "a", "viral_score": 8.5},
+            {"clip_id": "b", "viral_score": 7.2},
+            {"clip_id": "c", "viral_score": 9.1},
+            {"clip_id": "d", "viral_score": 5.0},
+        ]
+        filtered = step2_llm_curator.filter_verified_clips(clips_high, min_viral_score=7.0, min_final_clips=3)
+        self.assertEqual(len(filtered), 3)
+        self.assertEqual([c["viral_score"] for c in filtered], [9.1, 8.5, 7.2])
+
+        # Fewer than 3 clips >= 7.0 -> keeps top 3 overall
+        clips_low = [
+            {"clip_id": "a", "viral_score": 8.0},
+            {"clip_id": "b", "viral_score": 6.5},
+            {"clip_id": "c", "viral_score": 6.1},
+            {"clip_id": "d", "viral_score": 4.0},
+        ]
+        filtered_low = step2_llm_curator.filter_verified_clips(clips_low, min_viral_score=7.0, min_final_clips=3)
+        self.assertEqual(len(filtered_low), 3)
+        self.assertEqual([c["viral_score"] for c in filtered_low], [8.0, 6.5, 6.1])
+
+    def test_run_step2_two_pass_multimodal_and_unload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            run_dir = cfg["resolved_paths"]["workspace_dir"] / "run_01"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            step1_data = {
+                "run_id": "run_01",
+                "media_info": {"video_path": str(tmp / "Videos" / "stream.mkv"), "duration": 180.0},
+                "transcript_segments": [
+                    {"start": 10.0, "end": 14.0, "text": "โลวแล้ว", "words": []},
+                    {"start": 15.0, "end": 42.0, "text": "แตกหนึ่ง สวยพี่", "words": []},
+                ],
+                "spikes": [{"time": 38.0, "prominence": 15.0}],
+                "candidates": [
+                    {
+                        "candidate_id": "cand_01",
+                        "start": 10.0,
+                        "end": 45.0,
+                        "duration": 35.0,
+                        "peak_db": -10.0,
+                        "relative_db": 22.0,
+                        "spike_score": 25.0,
+                        "obs_markers": [],
+                        "chat_bursts": [],
+                        "segments": [{"start": 10.0, "end": 42.0, "text": "โลวแล้ว แตกหนึ่ง"}],
+                    }
+                ],
+            }
+
+            pass1_resp = {
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.0,
+                        "category": "intense_clutch",
+                        "start_time": 10.0,
+                        "end_time": 42.0,
+                        "teaser_segment": {"start": 37.5, "end": 39.3},
+                        "hook_options": ["ช็อตนี้ตึงจัด!"],
+                        "caption_and_hashtags": "คลัทช์สวย #Gaming",
+                        "edit_markers": [{"timestamp": 38.0, "type": "ZOOM_IN_120", "note": "หน้าเหวอ"}],
+                        "corrected_segments": [{"start": 10.0, "end": 14.0, "text": "โลว์แล้ว"}],
+                    }
+                ]
+            }
+            pass2_resp = {
+                "selected_clips": [
+                    {
+                        **pass1_resp["selected_clips"][0],
+                        "viral_score": 9.2,
+                    }
+                ]
+            }
+
+            fake_client = mock.Mock(spec=step2_llm_curator.OllamaClient)
+            fake_client.model = "gemma4:12b"
+            fake_client.chat_json.side_effect = [pass1_resp, pass2_resp]
+
+            def fake_ffmpeg(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"FAKEJPEG")
+                return mock.Mock(returncode=0)
+
+            with mock.patch("step2_llm_curator.run_command", side_effect=fake_ffmpeg):
+                res = step2_llm_curator.run_step2(cfg, step1_data, run_dir, client=fake_client)
+
+            self.assertEqual(len(res["selected_clips"]), 1)
+            self.assertEqual(res["selected_clips"][0]["viral_score"], 9.2)
+            self.assertEqual(len(res["selected_clips"][0]["keyframes"]), 4)
+            # Verify Pass 2 received multimodal list content with 4 image_url frames
+            p2_call_content = fake_client.chat_json.call_args_list[1].kwargs["user_content"]
+            image_parts = [p for p in p2_call_content if p["type"] == "image_url"]
+            self.assertEqual(len(image_parts), 4)
+            fake_client.unload_model.assert_called_once()
+
+
+class TestStep3AndStep4ResolveRender(unittest.TestCase):
+    def test_fcpxml_srt_ass_and_ffmpeg_filtergraph(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            run_dir = cfg["resolved_paths"]["workspace_dir"] / "run_02"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            video_path = cfg["resolved_paths"]["raw_videos_dir"] / "stream_2026.mkv"
+            video_path.write_bytes(b"FAKEVIDEO")
+
+            step1_data = {
+                "run_id": "run_02",
+                "media_info": {
+                    "video_path": str(video_path),
+                    "filename": video_path.name,
+                    "duration": 300.0,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0,
+                    "audio_streams": [
+                        {"audio_order": 0, "channels": 2, "sample_rate": 48000},
+                        {"audio_order": 1, "channels": 1, "sample_rate": 48000},
+                        {"audio_order": 2, "channels": 2, "sample_rate": 48000},
+                    ],
+                    "is_multitrack": True,
+                    "mic_audio_order": 1,
+                    "game_audio_order": 2,
+                },
+                "transcript_segments": [
+                    {
+                        "start": 10.0,
+                        "end": 12.5,
+                        "text": "โลวแล้ว ยิงเลย",
+                        "words": [
+                            {"start": 10.0, "end": 11.2, "word": "โลวแล้ว"},
+                            {"start": 11.3, "end": 12.5, "word": "ยิงเลย"},
+                        ],
+                    },
+                    # 2.5s silence gap between 12.5 and 15.0 -> should be jump-cut!
+                    {
+                        "start": 15.0,
+                        "end": 18.0,
+                        "text": "แตกหนึ่ง ว้าวซ่า",
+                        "words": [
+                            {"start": 15.0, "end": 16.5, "word": "แตกหนึ่ง"},
+                            {"start": 16.6, "end": 18.0, "word": "ว้าวซ่า"},
+                        ],
+                    },
+                ],
+            }
+            step2_data = {
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.9,
+                        "category": "intense_clutch",
+                        "start_time": 10.0,
+                        "end_time": 18.0,
+                        "teaser_segment": {"start": 16.0, "end": 17.8},
+                        "hook_options": ["ช็อตนี้ตึงจัด!"],
+                        "caption_and_hashtags": "โคตรตึง #ValorantTH",
+                        "edit_markers": [
+                            {"timestamp": 11.5, "type": "ZOOM_IN_120", "note": "หน้าเหวอ"},
+                            {"timestamp": 16.5, "type": "SFX_BOOM", "note": "ปิดเกม"},
+                        ],
+                        "corrected_segments": [
+                            {"start": 10.0, "end": 12.5, "text": "โลว์แล้ว ยิงเลย"},
+                            {"start": 15.0, "end": 18.0, "text": "แตกหนึ่ง ว้าวซ่า"},
+                        ],
+                    }
+                ]
+            }
+
+            step3_out = step3_resolve_exporter.run_step3(
+                cfg, step1_data, step2_data, run_dir, date_prefix="2026-12-15"
+            )
+            pkg = step3_out["packages"][0]
+            plan = pkg["timeline_plan"]
+
+            # 1 teaser + 2 speech chunks (silence gap 12.5..15.0 cut)
+            self.assertEqual(len(plan["timeline_segments"]), 3)
+            self.assertTrue(plan["timeline_segments"][0]["is_teaser"])
+
+            fcpxml_text = Path(pkg["fcpxml_path"]).read_text(encoding="utf-8")
+            self.assertIn('version="1.9"', fcpxml_text)
+            self.assertIn("<!DOCTYPE fcpxml>", fcpxml_text)
+            xml_body = fcpxml_text.split("<!DOCTYPE fcpxml>\n", 1)[1]
+            root = ET.fromstring(xml_body)
+            seq = root.find(".//sequence")
+            self.assertIsNotNone(seq)
+            self.assertEqual(root.find(".//format[@id='r1']").attrib["width"], "1080")
+            self.assertEqual(root.find(".//format[@id='r1']").attrib["height"], "1920")
+
+            # V2 webcam connected clips on lane="1" with -96dB mute
+            v2_clips = root.findall(".//asset-clip[@lane='1']")
+            self.assertEqual(len(v2_clips), 3)
+            self.assertEqual(v2_clips[0].find("adjust-volume").attrib["amount"], "-96dB")
+
+            # Timeline markers present
+            markers = [m.attrib["value"] for m in root.findall(".//marker")]
+            self.assertTrue(any("[HOOK]" in m for m in markers))
+            self.assertTrue(any("[ZOOM_IN]" in m for m in markers))
+            self.assertTrue(any("[SFX_HIT]" in m for m in markers))
+
+            # Verify SRT & ASS files
+            srt_text = Path(pkg["srt_path"]).read_text(encoding="utf-8")
+            self.assertIn("โลว์แล้ว ยิงเลย", srt_text)
+            ass_text = Path(pkg["ass_path"]).read_text(encoding="utf-8")
+            self.assertIn("PlayResX: 1080", ass_text)
+            self.assertNotIn("HookBanner,,0,0,0,,ช็อตนี้ตึงจัด!", ass_text)
+            burn_text = Path(pkg["burn_ass_path"]).read_text(encoding="utf-8")
+            self.assertIn("HookBanner,,0,0,0,,ช็อตนี้ตึงจัด!", burn_text)
+
+            # Verify FFmpeg filtergraph & CPU fallback render flow
+            fg = step4_preview_render.build_ffmpeg_filtergraph(
+                timeline_segments=plan["timeline_segments"],
+                media_info=step1_data["media_info"],
+                obs_layout=cfg["obs_layout"],
+                resolve_cfg=cfg["resolve_export"],
+                audio_cfg=cfg["audio"],
+            )
+            self.assertIn("highpass=f=80", fg)
+            self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", fg)
+            self.assertIn("vstack=inputs=2", fg)
+            self.assertIn("ass=preview_burn.ass", fg)
+
+            # Test NVENC failure -> libx264 fallback
+            calls = []
+
+            def fake_render_run(cmd, **kwargs):
+                calls.append(cmd)
+                if "h264_nvenc" in cmd:
+                    raise pipeline_utils.SubprocessError("No NVENC", cmd=cmd, returncode=1)
+                Path(cmd[-1]).write_bytes(b"MP4DATA")
+                return mock.Mock(returncode=0)
+
+            with mock.patch("step4_preview_render.run_command", side_effect=fake_render_run):
+                step4_out = step4_preview_render.run_step4(cfg, step3_out, run_dir)
+
+            self.assertEqual(len(calls), 2)
+            self.assertIn("h264_nvenc", calls[0])
+            self.assertIn("libx264", calls[1])
+            self.assertTrue(Path(step4_out["rendered_clips"][0]["mp4_path"]).exists())
+
+
+class TestMainPipelineAndCleanup(unittest.TestCase):
+    def test_storage_hygiene_7_day_retention_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            videos_dir = cfg["resolved_paths"]["raw_videos_dir"]
+            history_path = cfg["resolved_paths"]["history_file"]
+
+            old_processed = videos_dir / "old_processed.mkv"
+            old_unprocessed = videos_dir / "old_unprocessed.mkv"
+            recent_processed = videos_dir / "recent_processed.mkv"
+
+            for f in (old_processed, old_unprocessed, recent_processed):
+                f.write_bytes(b"STREAMDATA")
+
+            pipeline_utils.record_processed_video(history_path, old_processed, "r1", 2, [])
+            pipeline_utils.record_processed_video(history_path, recent_processed, "r2", 1, [])
+
+            ten_days_ago = os.path.getmtime(old_processed) - (10 * 86400)
+            os.utime(old_processed, (ten_days_ago, ten_days_ago))
+            os.utime(old_unprocessed, (ten_days_ago, ten_days_ago))
+
+            deleted = main_pipeline.enforce_storage_hygiene(videos_dir, history_path, cfg)
+            self.assertEqual(deleted, [old_processed])
+            self.assertFalse(old_processed.exists())
+            self.assertTrue(old_unprocessed.exists())
+            self.assertTrue(recent_processed.exists())
+
+    def test_telegram_html_escaping_and_crop_helper(self) -> None:
+        html_msg = main_pipeline.build_telegram_report_html(
+            {"filename": "live_<test>&1.mkv", "duration": 3661.0},
+            [
+                {
+                    "clip_id": "clip_01",
+                    "viral_score": 9.0,
+                    "category": "intense_clutch",
+                    "duration": 35.0,
+                    "hook_options": ["1v5 คลัทช์สุดจัด <3"],
+                    "caption_and_hashtags": "#Valorant & #Shorts",
+                    "fcpxml_path": "/mnt/d/Streams/Resolve_Imports/2026_clip_01.fcpxml",
+                }
+            ],
+        )
+        self.assertIn("live_&lt;test&gt;&amp;1.mkv", html_msg)
+        self.assertIn("D:/Streams/Resolve_Imports/2026_clip_01.fcpxml", html_msg)
+
+        crop = compute_webcam_crop(1920, 1080, 480, 270, "bottom-right", 20, 30)
+        self.assertEqual(crop, {"x": 1420, "y": 780, "w": 480, "h": 270})
+
+    def test_thai_combining_mark_merging(self) -> None:
+        tokens = [
+            {"start": 0.0, "end": 0.4, "text": "ยิง"},
+            {"start": 0.4, "end": 0.6, "text": "\u0e48"},  # combining tone mark mai ek
+            {"start": 0.6, "end": 1.0, "text": "เลย"},
+        ]
+        merged = step3_resolve_exporter._merge_thai_combining_tokens(tokens)
+        self.assertEqual(len(merged), 2)
+        self.assertEqual(merged[0]["text"], "ยิง\u0e48")
+
+    def test_obs_markers_chat_bursts_and_video_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            videos_dir = cfg["resolved_paths"]["raw_videos_dir"]
+            history = {"processed_files": {}}
+
+            old_vid = videos_dir / "old_stream.mkv"
+            new_vid = videos_dir / "new_stream.mkv"
+            old_vid.write_bytes(b"OLD")
+            new_vid.write_bytes(b"NEW")
+
+            thirty_hours_ago = os.path.getmtime(old_vid) - (30 * 3600)
+            os.utime(old_vid, (thirty_hours_ago, thirty_hours_ago))
+
+            selected = step1_audio_transcribe.find_latest_eligible_video(
+                videos_dir=videos_dir, config=cfg, history=history, skip_lock_check=True
+            )
+            self.assertEqual(selected, new_vid)
+
+            # Test OBS markers & chat bursts parsing
+            new_vid.with_suffix(".txt").write_text("00:01:25.5 CLUTCH_KILL\n125 EPIC_FAIL\n", encoding="utf-8")
+            chat_lines = [json.dumps({"offset_seconds": 85.0 + i * 0.2}) for i in range(12)]
+            new_vid.with_suffix(".jsonl").write_text("\n".join(chat_lines), encoding="utf-8")
+
+            markers = step1_audio_transcribe.load_obs_markers(new_vid)
+            bursts = step1_audio_transcribe.load_chat_bursts(new_vid)
+            self.assertEqual(len(markers), 2)
+            self.assertAlmostEqual(markers[0]["time"], 85.5)
+            self.assertEqual(len(bursts), 1)
+            self.assertEqual(bursts[0]["messages"], 12)
+
+    def test_end_to_end_run_pipeline_orchestration(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            cfg_path = tmp / "config.json"
+            # Serialize resolved paths into JSON config cleanly
+            json_cfg = {
+                **{k: v for k, v in cfg.items() if k != "resolved_paths"},
+                "paths": {
+                    **cfg["paths"],
+                    "raw_videos_dir": str(cfg["resolved_paths"]["raw_videos_dir"]),
+                    "workspace_dir": str(cfg["resolved_paths"]["workspace_dir"]),
+                    "resolve_imports_dir": str(cfg["resolved_paths"]["resolve_imports_dir"]),
+                    "output_shorts_dir": str(cfg["resolved_paths"]["output_shorts_dir"]),
+                    "history_file": str(cfg["resolved_paths"]["history_file"]),
+                    "log_dir": str(cfg["resolved_paths"]["log_dir"]),
+                    "system_prompt_file": str(cfg["resolved_paths"]["system_prompt_file"]),
+                },
+            }
+            cfg_path.write_text(json.dumps(json_cfg), encoding="utf-8")
+
+            raw_vid = cfg["resolved_paths"]["raw_videos_dir"] / "tonight.mkv"
+            raw_vid.write_bytes(b"RAWSTREAM")
+
+            fake_step1 = {
+                "run_id": "test_run",
+                "media_info": {
+                    "video_path": str(raw_vid),
+                    "filename": raw_vid.name,
+                    "duration": 120.0,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 60.0,
+                    "audio_streams": [{"audio_order": 0, "channels": 2, "sample_rate": 48000}],
+                    "is_multitrack": False,
+                    "mic_audio_order": 0,
+                    "game_audio_order": None,
+                },
+                "transcript_segments": [
+                    {
+                        "start": 10.0,
+                        "end": 42.0,
+                        "text": "แตกหนึ่ง ชุบหน่อย",
+                        "words": [
+                            {"start": 10.0, "end": 11.0, "word": "แตกหนึ่ง"},
+                            {"start": 11.2, "end": 12.5, "word": "ชุบหน่อย"},
+                        ],
+                    }
+                ],
+                "spikes": [{"time": 11.0, "prominence": 15.0}],
+                "candidates": [],
+            }
+            fake_step2 = {
+                "run_id": "test_run",
+                "media_info": fake_step1["media_info"],
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.8,
+                        "category": "intense_clutch",
+                        "start_time": 10.0,
+                        "end_time": 42.0,
+                        "teaser_segment": {"start": 10.0, "end": 12.0},
+                        "hook_options": ["คลัทช์โคตรโหด!"],
+                        "caption_and_hashtags": "#Shorts #ThaiStreamer",
+                        "edit_markers": [{"timestamp": 11.2, "type": "ZOOM_IN_120", "note": "reaction"}],
+                        "corrected_segments": [{"start": 10.0, "end": 12.5, "text": "แตกหนึ่ง ชุบหน่อย"}],
+                    }
+                ],
+            }
+
+            def fake_render(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"FAKE_MP4")
+                return mock.Mock(returncode=0)
+
+            fake_requests = types.SimpleNamespace(
+                post=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock()))
+            )
+
+            try:
+                with mock.patch("main_pipeline.run_step1", return_value=fake_step1):
+                    with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
+                        with mock.patch("step4_preview_render.run_command", side_effect=fake_render):
+                            with mock.patch.dict(sys.modules, {"requests": fake_requests}):
+                                exit_code = main_pipeline.run_pipeline(
+                                    config_path=cfg_path,
+                                    skip_lock_check=True,
+                                )
+            finally:
+                mp_logger = logging.getLogger("main_pipeline")
+                for handler in list(mp_logger.handlers):
+                    handler.close()
+                    mp_logger.removeHandler(handler)
+
+            self.assertEqual(exit_code, 0)
+            history = pipeline_utils.load_history(cfg["resolved_paths"]["history_file"])
+            self.assertTrue(pipeline_utils.is_video_processed(history, raw_vid))
+            # Verify Telegram sendMessage + sendVideo were both called
+            urls = [call.args[0] for call in fake_requests.post.call_args_list]
+            self.assertTrue(any(u.endswith("/sendMessage") for u in urls))
+            self.assertTrue(any(u.endswith("/sendVideo") for u in urls))
+
+
+if __name__ == "__main__":
+    unittest.main()

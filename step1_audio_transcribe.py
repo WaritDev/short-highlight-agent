@@ -1,0 +1,837 @@
+"""Step 1: Stream ingestion, OBS file-lock verification, multi-track audio extraction,
+dB spike detection, and faster-whisper word-level transcription with strict VRAM cleanup.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from pipeline_utils import (
+    SubprocessError,
+    clamp,
+    is_video_processed,
+    load_config,
+    load_history,
+    release_cuda_memory,
+    run_command,
+    setup_logger,
+    wsl_to_windows_path,
+)
+
+_HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+
+
+def is_file_unlocked(
+    file_path: Path,
+    lock_check_seconds: float = 30.0,
+    poll_interval_seconds: float = 5.0,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Verify a recording is not actively written/locked by OBS by monitoring size & mtime."""
+    if not file_path.exists() or not file_path.is_file():
+        return False
+
+    try:
+        initial_stat = file_path.stat()
+    except OSError as exc:
+        if logger:
+            logger.warning("Cannot stat file %s: %s", file_path, exc)
+        return False
+
+    if initial_stat.st_size <= 0:
+        if logger:
+            logger.info("Skipping zero-byte file: %s", file_path.name)
+        return False
+
+    try:
+        with file_path.open("rb"):
+            pass
+    except OSError as exc:
+        if logger:
+            logger.info("File is locked by another process (%s): %s", exc, file_path.name)
+        return False
+
+    if lock_check_seconds <= 0:
+        return True
+
+    if logger:
+        logger.info(
+            "Checking OBS file-lock stability for %.0fs on %s...",
+            lock_check_seconds,
+            file_path.name,
+        )
+
+    elapsed = 0.0
+    interval = max(0.1, min(poll_interval_seconds, lock_check_seconds))
+    while elapsed < lock_check_seconds:
+        sleep_for = min(interval, lock_check_seconds - elapsed)
+        time.sleep(sleep_for)
+        elapsed += sleep_for
+
+        try:
+            current_stat = file_path.stat()
+        except OSError as exc:
+            if logger:
+                logger.warning("File disappeared or became unreadable during lock check: %s", exc)
+            return False
+
+        if (
+            current_stat.st_size != initial_stat.st_size
+            or current_stat.st_mtime_ns != initial_stat.st_mtime_ns
+        ):
+            if logger:
+                logger.info(
+                    "File is still actively growing (OBS recording in progress): %s",
+                    file_path.name,
+                )
+            return False
+
+    return True
+
+
+def find_latest_eligible_video(
+    videos_dir: Path,
+    config: dict[str, Any],
+    history: dict[str, Any],
+    skip_lock_check: bool = False,
+    specific_video: Path | None = None,
+    logger: logging.Logger | None = None,
+) -> Path | None:
+    """Find the newest unprocessed .mkv/.mp4 within lookback_hours that is not locked by OBS."""
+    ingestion_cfg = config.get("ingestion", {})
+    lock_seconds = 0.0 if skip_lock_check else float(ingestion_cfg.get("lock_check_seconds", 30.0))
+    poll_seconds = float(ingestion_cfg.get("lock_poll_interval_seconds", 5.0))
+
+    if specific_video is not None:
+        target = specific_video.resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Specified video does not exist: {target}")
+        if not is_file_unlocked(target, lock_seconds, poll_seconds, logger=logger):
+            raise RuntimeError(f"Specified video is currently locked or actively being written: {target}")
+        return target
+
+    if not videos_dir.exists():
+        if logger:
+            logger.warning("Raw videos directory does not exist: %s", videos_dir)
+        return None
+
+    extensions = {ext.lower() for ext in ingestion_cfg.get("extensions", [".mkv", ".mp4"])}
+    lookback_hours = float(ingestion_cfg.get("lookback_hours", 18.0))
+    cutoff_epoch = time.time() - (lookback_hours * 3600.0)
+
+    candidates: list[tuple[float, Path]] = []
+    for entry in videos_dir.iterdir():
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in extensions:
+            continue
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
+        if stat.st_mtime < cutoff_epoch:
+            continue
+        if is_video_processed(history, entry):
+            if logger:
+                logger.debug("Skipping already-processed video: %s", entry.name)
+            continue
+        candidates.append((stat.st_mtime, entry))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    if not candidates:
+        if logger:
+            logger.info("No new unprocessed recordings found in %s within the last %.1fh.", videos_dir, lookback_hours)
+        return None
+
+    for _, candidate_path in candidates:
+        if is_file_unlocked(candidate_path, lock_seconds, poll_seconds, logger=logger):
+            if logger:
+                logger.info("Selected recording for processing: %s", candidate_path)
+            return candidate_path
+
+    if logger:
+        logger.info("All recent candidate recordings are currently locked/growing.")
+    return None
+
+
+def _parse_fps(rate_str: str | None) -> float:
+    if not rate_str or rate_str in {"0/0", "0"}:
+        return 60.0
+    if "/" in rate_str:
+        num_s, den_s = rate_str.split("/", 1)
+        try:
+            num, den = float(num_s), float(den_s)
+            if den > 0:
+                return round(num / den, 3)
+        except ValueError:
+            return 60.0
+    try:
+        return float(rate_str)
+    except ValueError:
+        return 60.0
+
+
+def probe_media(
+    video_path: Path,
+    audio_cfg: dict[str, Any] | None = None,
+    ffprobe_bin: str = "ffprobe",
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Inspect video resolution, fps, duration, and audio tracks using ffprobe."""
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(video_path),
+    ]
+    result = run_command(cmd, logger=logger)
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise SubprocessError(
+            f"ffprobe returned invalid JSON for {video_path}",
+            cmd=cmd,
+            stderr=result.stdout[:500],
+        ) from exc
+
+    streams = data.get("streams", [])
+    fmt = data.get("format", {})
+
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video_stream:
+        raise ValueError(f"No video stream detected in {video_path}")
+
+    audio_streams_raw = [s for s in streams if s.get("codec_type") == "audio"]
+    if not audio_streams_raw:
+        raise ValueError(f"No audio stream detected in {video_path}")
+
+    duration = float(fmt.get("duration") or video_stream.get("duration") or 0.0)
+    fps = _parse_fps(video_stream.get("avg_frame_rate") or video_stream.get("r_frame_rate"))
+    width = int(video_stream.get("width") or 1920)
+    height = int(video_stream.get("height") or 1080)
+
+    audio_streams: list[dict[str, Any]] = []
+    for order_idx, stream in enumerate(audio_streams_raw):
+        tags = stream.get("tags") or {}
+        audio_streams.append(
+            {
+                "audio_order": order_idx,
+                "track_number": order_idx + 1,
+                "stream_index": int(stream.get("index", order_idx)),
+                "codec_name": stream.get("codec_name", "unknown"),
+                "channels": int(stream.get("channels") or 2),
+                "sample_rate": int(stream.get("sample_rate") or 48000),
+                "title": tags.get("title", ""),
+            }
+        )
+
+    audio_cfg = audio_cfg or {}
+    preferred_mic_1based = int(audio_cfg.get("mic_track", 2))
+    preferred_game_1based = int(audio_cfg.get("game_track", 3))
+
+    if len(audio_streams) == 1:
+        mic_order = 0
+        game_order: int | None = None
+    else:
+        mic_order = min(max(preferred_mic_1based - 1, 0), len(audio_streams) - 1)
+        if 1 <= preferred_game_1based <= len(audio_streams) and (preferred_game_1based - 1) != mic_order:
+            game_order = preferred_game_1based - 1
+        else:
+            fallback_order = 0 if mic_order != 0 else 1
+            game_order = fallback_order if fallback_order < len(audio_streams) else None
+
+    return {
+        "video_path": str(video_path.resolve()),
+        "windows_video_path": wsl_to_windows_path(str(video_path.resolve())),
+        "filename": video_path.name,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "audio_streams": audio_streams,
+        "is_multitrack": len(audio_streams) > 1,
+        "mic_audio_order": mic_order,
+        "game_audio_order": game_order,
+    }
+
+
+def extract_mic_wav(
+    video_path: Path,
+    output_wav: Path,
+    mic_audio_order: int,
+    sample_rate: int = 16000,
+    ffmpeg_bin: str = "ffmpeg",
+    logger: logging.Logger | None = None,
+) -> Path:
+    """Extract the isolated microphone track to 16kHz mono PCM WAV."""
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(video_path),
+        "-map",
+        f"0:a:{mic_audio_order}",
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(sample_rate),
+        "-c:a",
+        "pcm_s16le",
+        str(output_wav),
+    ]
+    if logger:
+        logger.info("Extracting audio track 0:a:%d -> %s", mic_audio_order, output_wav.name)
+    run_command(cmd, logger=logger)
+    return output_wav
+
+
+def detect_audio_spikes(
+    wav_path: Path,
+    window_seconds: float = 0.5,
+    prominence_db: float = 8.5,
+    min_distance_seconds: float = 8.0,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Analyze mic_clean.wav with numpy/scipy to detect dB spikes (laughter, screaming, hype)."""
+    import numpy as np  # type: ignore
+    from scipy.io import wavfile  # type: ignore
+    from scipy.signal import find_peaks  # type: ignore
+
+    sample_rate, data = wavfile.read(str(wav_path))
+    if data.size == 0:
+        return {"baseline_db": -60.0, "window_seconds": window_seconds, "db_series": [], "spikes": []}
+
+    if data.ndim > 1:
+        data = data[:, 0]
+
+    if np.issubdtype(data.dtype, np.integer):
+        max_val = float(np.iinfo(data.dtype).max)
+        audio = data.astype(np.float32) / max_val
+    else:
+        audio = data.astype(np.float32)
+
+    window_samples = max(1, int(sample_rate * window_seconds))
+    usable_len = (len(audio) // window_samples) * window_samples
+    if usable_len == 0:
+        rms_val = float(np.sqrt(np.mean(audio**2)))
+        db_val = float(20.0 * np.log10(max(rms_val, 1e-7)))
+        return {"baseline_db": db_val, "window_seconds": window_seconds, "db_series": [db_val], "spikes": []}
+
+    blocks = audio[:usable_len].reshape(-1, window_samples)
+    rms = np.sqrt(np.mean(blocks**2, axis=1))
+    db_series = 20.0 * np.log10(np.maximum(rms, 1e-7))
+
+    active_mask = db_series > -70.0
+    baseline_db = float(np.median(db_series[active_mask])) if np.any(active_mask) else float(np.median(db_series))
+
+    distance_bins = max(1, int(round(min_distance_seconds / window_seconds)))
+    min_height = baseline_db + (prominence_db * 0.55)
+    peak_indices, props = find_peaks(
+        db_series,
+        prominence=prominence_db,
+        distance=distance_bins,
+        height=min_height,
+    )
+
+    spikes: list[dict[str, float]] = []
+    prominences = props.get("prominences", [])
+    for idx, peak_idx in enumerate(peak_indices):
+        peak_db = float(db_series[peak_idx])
+        prom = float(prominences[idx]) if idx < len(prominences) else max(0.0, peak_db - baseline_db)
+        spikes.append(
+            {
+                "time": round(float(peak_idx) * window_seconds + (window_seconds / 2.0), 3),
+                "db": round(peak_db, 2),
+                "prominence": round(prom, 2),
+                "relative_db": round(peak_db - baseline_db, 2),
+            }
+        )
+
+    if logger:
+        logger.info(
+            "Audio spike analysis: baseline=%.1f dBFS, detected %d spikes.",
+            baseline_db,
+            len(spikes),
+        )
+
+    return {
+        "baseline_db": round(baseline_db, 2),
+        "window_seconds": window_seconds,
+        "db_series": [round(float(x), 2) for x in db_series.tolist()],
+        "spikes": spikes,
+    }
+
+
+def _parse_timestamp_token(token: str) -> float | None:
+    token = token.strip()
+    match = _HMS_RE.match(token)
+    if match:
+        h = int(match.group(1) or 0)
+        m = int(match.group(2))
+        s = float(match.group(3))
+        return h * 3600.0 + m * 60.0 + s
+    try:
+        return float(token)
+    except ValueError:
+        return None
+
+
+def load_obs_markers(video_path: Path) -> list[dict[str, Any]]:
+    """Load optional OBS hotkey markers from matching .txt sidecar files if present."""
+    candidates = [
+        video_path.with_suffix(".txt"),
+        video_path.with_name(f"{video_path.stem}_markers.txt"),
+        video_path.parent / "obs_markers.txt",
+    ]
+    markers: list[dict[str, Any]] = []
+    for marker_file in candidates:
+        if not marker_file.exists():
+            continue
+        for line in marker_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split(None, 1)
+            ts = _parse_timestamp_token(parts[0])
+            if ts is not None:
+                markers.append({"time": ts, "note": parts[1] if len(parts) > 1 else "OBS_HOTKEY"})
+    return markers
+
+
+def load_chat_bursts(video_path: Path, window_seconds: float = 10.0) -> list[dict[str, Any]]:
+    """Compute chat velocity bursts from optional .jsonl chat logs if present."""
+    candidates = [
+        video_path.with_suffix(".jsonl"),
+        video_path.with_name(f"{video_path.stem}_chat.jsonl"),
+        video_path.parent / "chat.jsonl",
+    ]
+    timestamps: list[float] = []
+    for chat_file in candidates:
+        if not chat_file.exists():
+            continue
+        for line in chat_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+            for key in ("offset_seconds", "time_in_seconds", "timestamp", "time"):
+                if key in record:
+                    try:
+                        timestamps.append(float(record[key]))
+                        break
+                    except (TypeError, ValueError):
+                        pass
+        if timestamps:
+            break
+
+    if not timestamps:
+        return []
+
+    buckets: dict[int, int] = {}
+    for ts in timestamps:
+        if ts < 0:
+            continue
+        bucket = int(ts // window_seconds)
+        buckets[bucket] = buckets.get(bucket, 0) + 1
+
+    if not buckets:
+        return []
+    max_bucket = max(buckets.keys())
+    total_windows = max(1, max_bucket + 1)
+    if total_windows <= 2:
+        threshold = 5.0
+    else:
+        zero_count = total_windows - len(buckets)
+        sorted_vals = sorted(buckets.values())
+        mid_idx = total_windows // 2
+        median_rate = 0.0 if mid_idx < zero_count else float(sorted_vals[mid_idx - zero_count])
+        avg_rate = sum(sorted_vals) / float(total_windows)
+        threshold = max(5.0, median_rate * 2.5, avg_rate * 2.0)
+
+    return [
+        {"time": (bucket + 0.5) * window_seconds, "messages": count}
+        for bucket, count in sorted(buckets.items())
+        if count >= threshold
+    ]
+
+
+def transcribe_audio_with_whisper(
+    wav_path: Path,
+    whisper_cfg: dict[str, Any],
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
+    """Run faster-whisper with word timestamps and immediately release CUDA VRAM afterward."""
+    from faster_whisper import WhisperModel  # type: ignore
+
+    model_size = str(whisper_cfg.get("model_size", "large-v3-turbo"))
+    device = str(whisper_cfg.get("device", "cuda"))
+    compute_type = str(whisper_cfg.get("compute_type", "float16"))
+    language = str(whisper_cfg.get("language", "th"))
+    word_timestamps = bool(whisper_cfg.get("word_timestamps", True))
+    vad_filter = bool(whisper_cfg.get("vad_filter", True))
+    beam_size = int(whisper_cfg.get("beam_size", 5))
+
+    if logger:
+        logger.info(
+            "Loading faster-whisper (%s, device=%s, compute_type=%s)...",
+            model_size,
+            device,
+            compute_type,
+        )
+
+    model = WhisperModel(model_size, device=device, compute_type=compute_type)
+    segments_out: list[dict[str, Any]] = []
+    try:
+        segments_iter, info = model.transcribe(
+            str(wav_path),
+            language=language,
+            word_timestamps=word_timestamps,
+            vad_filter=vad_filter,
+            beam_size=beam_size,
+        )
+        if logger:
+            logger.info(
+                "Transcribing audio (detected_language=%s, prob=%.2f)...",
+                getattr(info, "language", language),
+                getattr(info, "language_probability", 1.0),
+            )
+        for seg in segments_iter:
+            words_list: list[dict[str, Any]] = []
+            for word in getattr(seg, "words", None) or []:
+                words_list.append(
+                    {
+                        "start": round(float(word.start), 3),
+                        "end": round(float(word.end), 3),
+                        "word": str(word.word),
+                        "probability": round(float(getattr(word, "probability", 1.0)), 3),
+                    }
+                )
+            segments_out.append(
+                {
+                    "start": round(float(seg.start), 3),
+                    "end": round(float(seg.end), 3),
+                    "text": str(seg.text).strip(),
+                    "words": words_list,
+                }
+            )
+    finally:
+        # Critical 16GB VRAM protection: drop Whisper before Ollama loads gemma4:12b
+        del model
+        release_cuda_memory(logger=logger)
+
+    if logger:
+        logger.info("Whisper transcription complete: %d speech segments.", len(segments_out))
+    return segments_out
+
+
+def _max_db_in_window(
+    db_series: list[float],
+    window_seconds: float,
+    start: float,
+    end: float,
+) -> float:
+    if not db_series or window_seconds <= 0:
+        return -30.0
+    i0 = max(0, int(start // window_seconds))
+    i1 = min(len(db_series), int(end // window_seconds) + 1)
+    if i1 <= i0:
+        return float(db_series[min(i0, len(db_series) - 1)])
+    return float(max(db_series[i0:i1]))
+
+
+def _overlap_ratio(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    inter = max(0.0, min(a_end, b_end) - max(a_start, b_start))
+    if inter <= 0:
+        return 0.0
+    min_len = min(a_end - a_start, b_end - b_start)
+    return inter / min_len if min_len > 0 else 0.0
+
+
+def _snap_window_to_segments(
+    center_start: float,
+    center_end: float,
+    segments: list[dict[str, Any]],
+    video_duration: float,
+    min_clip_sec: float,
+    max_clip_sec: float,
+) -> tuple[float, float]:
+    """Expand/snap a raw spike cluster to natural transcript boundaries inside [min_clip_sec, max_clip_sec]."""
+    target_mid = (center_start + center_end) / 2.0
+    desired_half = max(min_clip_sec, min(max_clip_sec, (center_end - center_start) + 28.0)) / 2.0
+    win_start = clamp(target_mid - desired_half, 0.0, max(0.0, video_duration - min_clip_sec))
+    win_end = clamp(win_start + desired_half * 2.0, min(video_duration, win_start + min_clip_sec), video_duration)
+
+    overlapping = [s for s in segments if s["end"] >= win_start and s["start"] <= win_end]
+    if overlapping:
+        snapped_start = max(0.0, overlapping[0]["start"] - 0.5)
+        snapped_end = min(video_duration, overlapping[-1]["end"] + 0.5)
+        if min_clip_sec <= (snapped_end - snapped_start) <= max_clip_sec:
+            win_start, win_end = snapped_start, snapped_end
+        elif (snapped_end - snapped_start) > max_clip_sec:
+            # Keep the sub-range closest to target_mid
+            win_start = clamp(target_mid - max_clip_sec / 2.0, 0.0, max(0.0, video_duration - max_clip_sec))
+            win_end = min(video_duration, win_start + max_clip_sec)
+
+    if (win_end - win_start) < min_clip_sec and video_duration >= min_clip_sec:
+        deficit = min_clip_sec - (win_end - win_start)
+        win_start = max(0.0, win_start - deficit / 2.0)
+        win_end = min(video_duration, win_start + min_clip_sec)
+        win_start = max(0.0, win_end - min_clip_sec)
+
+    return round(win_start, 3), round(win_end, 3)
+
+
+def build_candidate_windows(
+    transcript_segments: list[dict[str, Any]],
+    spike_result: dict[str, Any],
+    video_duration: float,
+    obs_markers: list[dict[str, Any]] | None = None,
+    chat_bursts: list[dict[str, Any]] | None = None,
+    min_candidates: int = 8,
+    max_candidates: int = 12,
+    min_clip_sec: float = 25.0,
+    max_clip_sec: float = 75.0,
+    merge_gap_sec: float = 12.0,
+) -> list[dict[str, Any]]:
+    """Cluster dB spikes, OBS markers, chat bursts, and dense speech into 8-12 candidate clips (25-75s)."""
+    obs_markers = obs_markers or []
+    chat_bursts = chat_bursts or []
+    spikes = spike_result.get("spikes", [])
+    db_series = spike_result.get("db_series", [])
+    window_sec = float(spike_result.get("window_seconds", 0.5))
+    baseline_db = float(spike_result.get("baseline_db", -35.0))
+
+    effective_duration = max(
+        video_duration,
+        max((s["end"] for s in transcript_segments), default=0.0),
+    )
+    if effective_duration <= 0:
+        return []
+
+    # 1. Collect anchor events (audio spikes + OBS markers + chat bursts)
+    anchors: list[tuple[float, float]] = []
+    for sp in spikes:
+        anchors.append((float(sp["time"]), float(sp["prominence"])))
+    for mk in obs_markers:
+        anchors.append((float(mk["time"]), 15.0))
+    for ch in chat_bursts:
+        anchors.append((float(ch["time"]), 10.0))
+
+    # 2. Cluster nearby anchors
+    anchors.sort(key=lambda x: x[0])
+    clusters: list[tuple[float, float, float]] = []
+    for ts, weight in anchors:
+        if not clusters or (ts - clusters[-1][1]) > merge_gap_sec:
+            clusters.append((ts, ts, weight))
+        else:
+            c_start, _, c_weight = clusters[-1]
+            clusters[-1] = (c_start, ts, c_weight + weight * 0.7)
+
+    # 3. Also generate fallback speech-density windows across the stream in case spikes are sparse
+    if transcript_segments:
+        step_sec = max(20.0, min_clip_sec)
+        cursor = 0.0
+        while cursor < effective_duration:
+            w_end = min(effective_duration, cursor + min_clip_sec + 15.0)
+            segs = [s for s in transcript_segments if s["end"] >= cursor and s["start"] <= w_end]
+            char_count = sum(len(s["text"]) for s in segs)
+            if char_count >= 15:
+                clusters.append((cursor, w_end, min(6.0, char_count / 45.0)))
+            cursor += step_sec
+
+    # 4. Convert clusters to snapped [start, end] candidates and score each
+    raw_candidates: list[dict[str, Any]] = []
+    for c_start, c_end, anchor_score in clusters:
+        start, end = _snap_window_to_segments(
+            c_start,
+            c_end,
+            transcript_segments,
+            effective_duration,
+            min_clip_sec,
+            max_clip_sec,
+        )
+        segs_in_win = [s for s in transcript_segments if s["end"] > start and s["start"] < end]
+        if not segs_in_win and not spikes:
+            continue
+
+        peak_db = _max_db_in_window(db_series, window_sec, start, end)
+        matching_spikes = [sp for sp in spikes if start <= sp["time"] <= end]
+        matching_markers = [mk for mk in obs_markers if start <= mk["time"] <= end]
+        matching_chat = [ch for ch in chat_bursts if start <= ch["time"] <= end]
+
+        word_count = sum(max(1, len(s.get("words") or s["text"].split())) for s in segs_in_win)
+        speech_score = min(8.0, word_count / 12.0)
+        spike_bonus = sum(float(sp["prominence"]) for sp in matching_spikes[:3]) * 0.6
+        marker_bonus = len(matching_markers) * 6.0
+        chat_bonus = len(matching_chat) * 3.5
+        total_score = round(anchor_score + speech_score + spike_bonus + marker_bonus + chat_bonus, 2)
+
+        raw_candidates.append(
+            {
+                "start": start,
+                "end": end,
+                "duration": round(end - start, 3),
+                "peak_db": round(peak_db, 2),
+                "relative_db": round(peak_db - baseline_db, 2),
+                "spike_score": total_score,
+                "spike_count": len(matching_spikes),
+                "obs_markers": matching_markers,
+                "chat_bursts": matching_chat,
+                "transcript_text": " ".join(s["text"] for s in segs_in_win).strip(),
+                "segments": segs_in_win,
+            }
+        )
+
+    # 5. Non-maximum suppression to avoid redundant overlapping windows
+    raw_candidates.sort(key=lambda item: item["spike_score"], reverse=True)
+    selected: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        if any(_overlap_ratio(cand["start"], cand["end"], s["start"], s["end"]) > 0.40 for s in selected):
+            continue
+        selected.append(cand)
+        if len(selected) >= max_candidates:
+            break
+
+    # If still fewer than min_candidates (short clips), relax overlap threshold once
+    if len(selected) < min_candidates:
+        for cand in raw_candidates:
+            if cand in selected:
+                continue
+            if any(_overlap_ratio(cand["start"], cand["end"], s["start"], s["end"]) > 0.75 for s in selected):
+                continue
+            selected.append(cand)
+            if len(selected) >= min_candidates:
+                break
+
+    for idx, cand in enumerate(selected, start=1):
+        cand["candidate_id"] = f"cand_{idx:02d}"
+
+    return selected
+
+
+def run_step1(
+    config: dict[str, Any],
+    run_dir: Path,
+    skip_lock_check: bool = False,
+    specific_video: Path | None = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any] | None:
+    """Execute full Step 1 ingestion, audio spike analysis, and Whisper transcription."""
+    resolved_paths = config["resolved_paths"]
+    paths_cfg = config.get("paths", {})
+    audio_cfg = config.get("audio", {})
+    whisper_cfg = config.get("whisper", {})
+
+    ffmpeg_bin = str(paths_cfg.get("ffmpeg_bin", "ffmpeg"))
+    ffprobe_bin = str(paths_cfg.get("ffprobe_bin", "ffprobe"))
+
+    history = load_history(resolved_paths["history_file"])
+    video_path = find_latest_eligible_video(
+        videos_dir=resolved_paths["raw_videos_dir"],
+        config=config,
+        history=history,
+        skip_lock_check=skip_lock_check,
+        specific_video=specific_video,
+        logger=logger,
+    )
+    if video_path is None:
+        return None
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    media_info = probe_media(video_path, audio_cfg=audio_cfg, ffprobe_bin=ffprobe_bin, logger=logger)
+
+    mic_wav_path = run_dir / "mic_clean.wav"
+    extract_mic_wav(
+        video_path=video_path,
+        output_wav=mic_wav_path,
+        mic_audio_order=media_info["mic_audio_order"],
+        sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+        ffmpeg_bin=ffmpeg_bin,
+        logger=logger,
+    )
+
+    spike_result = detect_audio_spikes(
+        wav_path=mic_wav_path,
+        window_seconds=float(audio_cfg.get("spike_window_seconds", 0.5)),
+        prominence_db=float(audio_cfg.get("spike_prominence_db", 8.5)),
+        min_distance_seconds=float(audio_cfg.get("min_spike_distance_seconds", 8.0)),
+        logger=logger,
+    )
+
+    obs_markers = load_obs_markers(video_path)
+    chat_bursts = load_chat_bursts(video_path)
+    transcript_segments = transcribe_audio_with_whisper(
+        wav_path=mic_wav_path,
+        whisper_cfg=whisper_cfg,
+        logger=logger,
+    )
+
+    candidates = build_candidate_windows(
+        transcript_segments=transcript_segments,
+        spike_result=spike_result,
+        video_duration=float(media_info["duration"]),
+        obs_markers=obs_markers,
+        chat_bursts=chat_bursts,
+        min_candidates=int(whisper_cfg.get("min_candidates", 8)),
+        max_candidates=int(whisper_cfg.get("max_candidates", 12)),
+        min_clip_sec=float(whisper_cfg.get("min_clip_seconds", 25.0)),
+        max_clip_sec=float(whisper_cfg.get("max_clip_seconds", 75.0)),
+        merge_gap_sec=float(whisper_cfg.get("merge_gap_seconds", 12.0)),
+    )
+
+    output_payload = {
+        "run_id": run_dir.name,
+        "media_info": media_info,
+        "mic_wav_path": str(mic_wav_path.resolve()),
+        "baseline_db": spike_result["baseline_db"],
+        "spikes": spike_result["spikes"],
+        "obs_markers": obs_markers,
+        "chat_bursts": chat_bursts,
+        "transcript_segments": transcript_segments,
+        "candidates": candidates,
+    }
+
+    output_json = run_dir / "step1_output.json"
+    output_json.write_text(json.dumps(output_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    if logger:
+        logger.info("Saved Step 1 output (%d candidates) -> %s", len(candidates), output_json)
+    return output_payload
+
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Step 1: Audio extraction, spike detection & Whisper")
+    parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
+    parser.add_argument("--run-dir", required=True, help="Workspace directory for this run")
+    parser.add_argument("--video", default=None, help="Optional explicit video file path")
+    parser.add_argument("--skip-lock-check", action="store_true", help="Skip 30s OBS file lock wait")
+    args = parser.parse_args()
+
+    cfg = load_config(args.config)
+    logger = setup_logger("step1_audio_transcribe", cfg["resolved_paths"].get("log_dir"))
+    run_step1(
+        config=cfg,
+        run_dir=Path(args.run_dir),
+        skip_lock_check=args.skip_lock_check,
+        specific_video=Path(args.video) if args.video else None,
+        logger=logger,
+    )
+
+
+if __name__ == "__main__":
+    main()

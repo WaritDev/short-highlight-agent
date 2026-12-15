@@ -1,0 +1,124 @@
+# Viral Stream Highlight Editor Configuration
+# All relative paths resolve relative to this project directory.
+# Windows paths (e.g. D:\Streams\...) are automatically mapped to /mnt/d/... when run inside WSL2.
+
+paths:
+  # "auto" resolves to Windows user's Videos folder (e.g. C:\Users\<USER>\Videos or /mnt/c/Users/<USER>/Videos)
+  raw_videos_dir: "auto"
+  workspace_dir: "./streams_data/Workspace"
+  resolve_imports_dir: "./streams_data/Resolve_Imports"
+  output_shorts_dir: "./streams_data/Output_Shorts"
+  history_file: "./streams_data/processed_history.json"
+  log_dir: "./logs"
+  system_prompt_file: "./prompts/gemma4_editor_system.txt"
+
+  # Optional custom binary paths if ffmpeg/ffprobe are not on PATH
+  ffmpeg_bin: "ffmpeg"
+  ffprobe_bin: "ffprobe"
+
+ingestion:
+  extensions: [".mkv", ".mp4"]
+  lookback_hours: 18
+  # OBS File Lock protection: wait and verify file size & mtime stay unchanged for 30s
+  lock_check_seconds: 30
+  lock_poll_interval_seconds: 5
+
+audio:
+  # 1-based track index (OBS Track 2 = isolated microphone -> ffmpeg 0:a:1)
+  mic_track: 2
+  # 1-based track index (OBS Track 1 or 3 = game/desktop audio). Falls back safely if missing.
+  game_track: 3
+  sample_rate: 16000
+  game_mix_volume: 0.35
+  # Audio spike detection parameters (dB prominence above median baseline)
+  spike_window_seconds: 0.5
+  spike_prominence_db: 8.5
+  min_spike_distance_seconds: 8.0
+
+whisper:
+  model_size: "large-v3-turbo"
+  device: "cuda"
+  compute_type: "float16"
+  language: "th"
+  word_timestamps: true
+  vad_filter: true
+  beam_size: 5
+  # Candidate generation bounds (Step 2 pre-selection)
+  min_candidates: 8
+  max_candidates: 12
+  min_clip_seconds: 25.0
+  max_clip_seconds: 75.0
+  merge_gap_seconds: 12.0
+
+ollama:
+  base_url: "http://127.0.0.1:11434/v1"
+  model: "gemma4:12b"
+  context_length: 32768
+  temperature: 0.2
+  timeout_seconds: 300
+  max_pass1_clips: 5
+  min_final_clips: 3
+  max_final_clips: 5
+  min_viral_score: 7.0
+  # Keyframe percentages for Pass 2 multimodal verification
+  keyframe_percentages: [0.0, 0.35, 0.70, 0.95]
+  keyframe_width: 960
+  unload_after_use: true
+
+obs_layout:
+  # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)
+  source_width: 1920
+  source_height: 1080
+  # Layout mode: "split_webcam" (V1 gameplay top + V2 webcam bottom) or "gameplay_only"
+  mode: "split_webcam"
+  # Gameplay crop region from 1920x1080 source (center 4:3 / 9:10 region or full 16:9)
+  gameplay_crop:
+    x: 420
+    y: 0
+    w: 1080
+    h: 1080
+  # Webcam crop region from 1920x1080 source (default: bottom-right 480x270 webcam box)
+  webcam_crop:
+    x: 1420
+    y: 780
+    w: 480
+    h: 270
+  # Vertical 9:16 split geometry inside 1080x1920 output
+  split_top_height: 1240
+  split_bottom_height: 680
+
+resolve_export:
+  width: 1080
+  height: 1920
+  fps: 60
+  silence_cut_threshold_seconds: 0.35
+  speech_pad_seconds: 0.10
+  enable_teaser_cold_open: true
+
+render:
+  video_codec: "h264_nvenc"
+  nvenc_preset: "p5"
+  nvenc_cq: 23
+  audio_codec: "aac"
+  audio_bitrate: "192k"
+  # Safe-zone subtitle & hook styling (1080x1920 PlayRes)
+  font_name: "Tahoma"
+  subtitle_font_size: 64
+  subtitle_margin_v: 420
+  hook_font_size: 56
+  hook_margin_v: 160
+  # Optional fallback to libx264 if NVENC is unavailable
+  allow_cpu_fallback: false
+
+telegram:
+  enabled: true
+  # Recommended: keep credentials in .env as TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
+  bot_token: ""
+  chat_id: ""
+  notify_when_no_video: false
+  max_upload_mb: 48.0
+
+cleanup:
+  enabled: true
+  retention_days: 7
+  dry_run: false

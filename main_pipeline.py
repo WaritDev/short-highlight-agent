@@ -1,0 +1,387 @@
+"""Main Sequential Orchestrator for the Viral Stream Highlight Editor Pipeline.
+
+Execution order (strictly sequential for 16GB VRAM safety):
+  1. Step 1: Ingestion, OBS lock check, mic track extraction, dB spikes, faster-whisper -> VRAM unload
+  2. Step 2: Multimodal two-pass curation with Ollama gemma4:12b -> VRAM unload
+  3. Step 3: DaVinci Resolve FCPXML 1.9 + SRT + ASS package export
+  4. Step 4: FFmpeg h264_nvenc 9:16 vertical preview rendering
+  5. Morning delivery via Telegram + processed_history.json update + 7-day storage hygiene
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import logging
+import time
+from pathlib import Path
+from typing import Any
+
+from pipeline_utils import (
+    format_hms,
+    is_video_processed,
+    load_config,
+    load_history,
+    record_processed_video,
+    setup_logger,
+    wsl_to_windows_path,
+)
+from step1_audio_transcribe import is_file_unlocked, run_step1
+from step2_llm_curator import run_step2
+from step3_resolve_exporter import run_step3
+from step4_preview_render import run_step4
+
+
+def _chunk_text(text: str, limit: int = 3900) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    lines = text.splitlines(keepends=True)
+    current = ""
+    for line in lines:
+        if len(current) + len(line) > limit and current:
+            chunks.append(current)
+            current = ""
+        current += line
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def build_telegram_report_html(
+    media_info: dict[str, Any],
+    clips: list[dict[str, Any]],
+) -> str:
+    """Format an HTML-safe Telegram morning report for the streamer."""
+    src_name = html.escape(str(media_info.get("filename", "stream")))
+    dur_str = format_hms(float(media_info.get("duration", 0.0)))
+
+    lines = [
+        "<b>🎬 Viral Stream Highlights Ready!</b>",
+        f"<b>Source:</b> <code>{src_name}</code> ({dur_str})",
+        f"<b>Approved Clips:</b> {len(clips)}",
+        "",
+    ]
+
+    for clip in clips:
+        cid = html.escape(str(clip.get("clip_id", "clip")))
+        score = clip.get("viral_score", 0)
+        cat = html.escape(str(clip.get("category", "")))
+        clip_dur = float(clip.get("duration", 0.0))
+        hooks = clip.get("hook_options") or []
+        caption = html.escape(str(clip.get("caption_and_hashtags", "")))
+        fcpxml_win = html.escape(wsl_to_windows_path(str(clip.get("fcpxml_path", ""))))
+
+        lines.append(f"<b>• {cid}</b> | Score: <b>{score}/10</b> | <i>{cat}</i> ({clip_dur:.1f}s)")
+        if hooks:
+            lines.append("  <b>Hooks:</b>")
+            for idx, h in enumerate(hooks[:3], start=1):
+                lines.append(f"   {idx}. {html.escape(str(h))}")
+        if caption:
+            lines.append(f"  <b>Caption:</b> {caption}")
+        if fcpxml_win:
+            lines.append(f"  <b>Resolve FCPXML:</b> <code>{fcpxml_win}</code>")
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def send_telegram_delivery(
+    telegram_cfg: dict[str, Any],
+    media_info: dict[str, Any],
+    clips: list[dict[str, Any]],
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Send the morning summary report and rendered 9:16 MP4 previews to Telegram."""
+    if not bool(telegram_cfg.get("enabled", True)):
+        if logger:
+            logger.info("Telegram delivery disabled in config.")
+        return False
+
+    bot_token = str(telegram_cfg.get("bot_token", "")).strip()
+    chat_id = str(telegram_cfg.get("chat_id", "")).strip()
+    if not bot_token or not chat_id or bot_token == "your_telegram_bot_token_here":
+        if logger:
+            logger.warning("Telegram bot_token or chat_id not configured; skipping Telegram delivery.")
+        return False
+
+    import requests  # type: ignore
+
+    api_base = f"https://api.telegram.org/bot{bot_token}"
+    report_html = build_telegram_report_html(media_info, clips)
+
+    for chunk in _chunk_text(report_html):
+        resp = requests.post(
+            f"{api_base}/sendMessage",
+            json={
+                "chat_id": chat_id,
+                "text": chunk,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+
+    max_upload_mb = float(telegram_cfg.get("max_upload_mb", 48.0))
+    for clip in clips:
+        mp4_str = clip.get("mp4_path")
+        if not mp4_str:
+            continue
+        mp4_path = Path(mp4_str)
+        if not mp4_path.exists():
+            continue
+
+        size_mb = mp4_path.stat().st_size / (1024 * 1024)
+        if size_mb > max_upload_mb:
+            msg = (
+                f"⚠️ {clip['clip_id']} preview is {size_mb:.1f} MB (exceeds {max_upload_mb:.0f} MB "
+                f"Telegram bot limit). Saved locally at:\n{wsl_to_windows_path(str(mp4_path))}"
+            )
+            requests.post(
+                f"{api_base}/sendMessage",
+                json={"chat_id": chat_id, "text": msg},
+                timeout=30,
+            ).raise_for_status()
+            continue
+
+        hook_preview = (clip.get("hook_options") or [""])[0]
+        caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
+        with mp4_path.open("rb") as fh:
+            resp = requests.post(
+                f"{api_base}/sendVideo",
+                data={"chat_id": chat_id, "caption": caption, "supports_streaming": "true"},
+                files={"video": (mp4_path.name, fh, "video/mp4")},
+                timeout=180,
+            )
+            resp.raise_for_status()
+
+    if logger:
+        logger.info("Telegram delivery completed for %d clips.", len(clips))
+    return True
+
+
+def enforce_storage_hygiene(
+    videos_dir: Path,
+    history_path: Path,
+    config: dict[str, Any],
+    dry_run_override: bool = False,
+    logger: logging.Logger | None = None,
+) -> list[Path]:
+    """Delete raw .mkv/.mp4 files older than retention_days ONLY if verified in processed_history.json."""
+    cleanup_cfg = config.get("cleanup", {})
+    if not bool(cleanup_cfg.get("enabled", True)):
+        return []
+
+    if not videos_dir.exists():
+        return []
+
+    retention_days = float(cleanup_cfg.get("retention_days", 7))
+    dry_run = dry_run_override or bool(cleanup_cfg.get("dry_run", False))
+    extensions = {ext.lower() for ext in config.get("ingestion", {}).get("extensions", [".mkv", ".mp4"])}
+
+    history = load_history(history_path)
+    cutoff_epoch = time.time() - (retention_days * 86400.0)
+    deleted: list[Path] = []
+
+    for entry in sorted(videos_dir.iterdir()):
+        if not entry.is_file() or entry.suffix.lower() not in extensions:
+            continue
+        try:
+            stat = entry.stat()
+        except OSError:
+            continue
+
+        if stat.st_mtime >= cutoff_epoch:
+            continue
+        if not is_video_processed(history, entry):
+            if logger:
+                logger.info(
+                    "Cleanup skipped (not yet recorded as completed in processed_history.json): %s",
+                    entry.name,
+                )
+            continue
+        if not is_file_unlocked(entry, lock_check_seconds=0.0, logger=logger):
+            continue
+
+        if dry_run:
+            if logger:
+                logger.info("[DRY-RUN] Would delete expired processed stream: %s", entry)
+            deleted.append(entry)
+        else:
+            try:
+                entry.unlink()
+                deleted.append(entry)
+                if logger:
+                    logger.info("Deleted expired processed stream (>%.0fd): %s", retention_days, entry.name)
+            except OSError as exc:
+                if logger:
+                    logger.warning("Failed to delete expired stream %s: %s", entry, exc)
+
+    return deleted
+
+
+def run_pipeline(
+    config_path: Path,
+    specific_video: Path | None = None,
+    skip_lock_check: bool = False,
+    skip_render: bool = False,
+    skip_telegram: bool = False,
+    cleanup_only: bool = False,
+    dry_run: bool = False,
+) -> int:
+    """Execute the end-to-end sequential stream highlight pipeline."""
+    config = load_config(config_path)
+    resolved_paths = config["resolved_paths"]
+    logger = setup_logger("main_pipeline", resolved_paths.get("log_dir"))
+
+    videos_dir = resolved_paths["raw_videos_dir"]
+    workspace_root = resolved_paths["workspace_dir"]
+    history_path = resolved_paths["history_file"]
+
+    if cleanup_only:
+        deleted = enforce_storage_hygiene(
+            videos_dir=videos_dir,
+            history_path=history_path,
+            config=config,
+            dry_run_override=dry_run,
+            logger=logger,
+        )
+        logger.info("Cleanup-only finished (%d files %s).", len(deleted), "matched" if dry_run else "deleted")
+        return 0
+
+    run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = workspace_root / run_id
+
+    logger.info("=== Starting Viral Stream Highlight Pipeline (run_id=%s) ===", run_id)
+
+    # Step 1: Audio extraction, dB spikes, Whisper transcription + VRAM cleanup
+    step1_data = run_step1(
+        config=config,
+        run_dir=run_dir,
+        skip_lock_check=skip_lock_check,
+        specific_video=specific_video,
+        logger=logger,
+    )
+    if step1_data is None:
+        logger.info("No eligible video to process. Running storage hygiene check and exiting cleanly.")
+        enforce_storage_hygiene(
+            videos_dir=videos_dir,
+            history_path=history_path,
+            config=config,
+            dry_run_override=dry_run,
+            logger=logger,
+        )
+        return 0
+
+    # Step 2: Multimodal Two-Pass Shot Selection (gemma4:12b) + Ollama VRAM unload
+    step2_data = run_step2(
+        config=config,
+        step1_data=step1_data,
+        run_dir=run_dir,
+        logger=logger,
+    )
+
+    # Step 3: DaVinci Resolve FCPXML 1.9 + SRT + ASS export
+    step3_data = run_step3(
+        config=config,
+        step1_data=step1_data,
+        step2_data=step2_data,
+        run_dir=run_dir,
+        logger=logger,
+    )
+
+    # Step 4: Vertical 9:16 Preview Render (h264_nvenc)
+    clips_for_report: list[dict[str, Any]] = []
+    if not skip_render:
+        step4_data = run_step4(
+            config=config,
+            step3_data=step3_data,
+            run_dir=run_dir,
+            logger=logger,
+        )
+        clips_for_report = step4_data.get("rendered_clips", [])
+    else:
+        logger.info("Skipping Step 4 MP4 render (--skip-render).")
+        for pkg in step3_data.get("packages", []):
+            clips_for_report.append(
+                {
+                    "package_name": pkg["package_name"],
+                    "clip_id": pkg["clip"]["clip_id"],
+                    "viral_score": pkg["clip"]["viral_score"],
+                    "category": pkg["clip"]["category"],
+                    "hook_options": pkg["clip"]["hook_options"],
+                    "caption_and_hashtags": pkg["clip"]["caption_and_hashtags"],
+                    "fcpxml_path": pkg["fcpxml_path"],
+                    "duration": pkg["timeline_plan"]["total_duration"],
+                }
+            )
+
+    # Step 5: Telegram Morning Delivery & History Logging + 7-Day Storage Hygiene
+    if not skip_telegram and not dry_run:
+        try:
+            send_telegram_delivery(
+                telegram_cfg=config.get("telegram", {}),
+                media_info=step1_data["media_info"],
+                clips=clips_for_report,
+                logger=logger,
+            )
+        except Exception as exc:
+            logger.error("Telegram delivery failed (continuing pipeline): %s", exc)
+
+    if not dry_run:
+        source_video = Path(step1_data["media_info"]["video_path"])
+        output_paths = [c.get("mp4_path") or c.get("fcpxml_path", "") for c in clips_for_report]
+        record_processed_video(
+            history_path=history_path,
+            video_path=source_video,
+            run_id=run_id,
+            clips_generated=len(clips_for_report),
+            outputs=output_paths,
+        )
+        logger.info("Recorded %s in %s.", source_video.name, history_path)
+
+    enforce_storage_hygiene(
+        videos_dir=videos_dir,
+        history_path=history_path,
+        config=config,
+        dry_run_override=dry_run,
+        logger=logger,
+    )
+
+    logger.info("=== Pipeline Finished Successfully (%d highlights generated) ===", len(clips_for_report))
+    return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="24/7 Local AI Viral Stream Highlight Pipeline")
+    parser.add_argument(
+        "--config",
+        default=str(Path(__file__).resolve().parent / "config.yaml"),
+        help="Path to config.yaml",
+    )
+    parser.add_argument("--video", default=None, help="Process a specific video file instead of auto-scanning")
+    parser.add_argument("--skip-lock-check", action="store_true", help="Skip 30s OBS file lock stability check")
+    parser.add_argument("--skip-render", action="store_true", help="Export Resolve FCPXML/SRT/ASS without MP4 rendering")
+    parser.add_argument("--skip-telegram", action="store_true", help="Do not send Telegram notifications")
+    parser.add_argument("--cleanup-only", action="store_true", help="Only enforce 7-day processed video cleanup")
+    parser.add_argument("--dry-run", action="store_true", help="Run without Telegram sends, history writes, or deletions")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    return run_pipeline(
+        config_path=Path(args.config),
+        specific_video=Path(args.video) if args.video else None,
+        skip_lock_check=args.skip_lock_check,
+        skip_render=args.skip_render,
+        skip_telegram=args.skip_telegram,
+        cleanup_only=args.cleanup_only,
+        dry_run=args.dry_run,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
