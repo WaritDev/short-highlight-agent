@@ -11,6 +11,8 @@ paths:
   history_file: "./streams_data/processed_history.json"
   log_dir: "./logs"
   fonts_dir: "./fonts"
+  bgm_dir: "./assets/bgm"
+  sfx_dir: "./assets/sfx"
   system_prompt_file: "./prompts/gemma4_editor_system.txt"
 
   # Optional custom binary paths if ffmpeg/ffprobe are not on PATH
@@ -37,19 +39,20 @@ audio:
   min_spike_distance_seconds: 8.0
 
 whisper:
-  # large-v3-turbo + initial_prompt gives fast (~15-20x realtime) transcription with gaming terms
+  # Fast & accurate Stage 1 scan (~18x realtime); Pass 3 LLM repairs Thai/English gaming slang
   model_size: "large-v3-turbo"
+  precision_model_size: ""
   device: "cuda"
   compute_type: "float16"
   language: "th"
+  multilingual: false
+  precision_multilingual: true
   word_timestamps: true
   vad_filter: true
   vad_parameters:
     min_silence_duration_ms: 700
     speech_pad_ms: 250
-  condition_on_previous_text: false
-  hallucination_silence_threshold: 1.5
-  initial_prompt: "สตรีมเมอร์ไทยเล่นเกม Valorant: แตกหนึ่ง โลว์แล้ว คัฟเวอร์ ชุบหน่อย ตีป้อม สไปค์ มิด เอ บี ฟลอว์เลส คลัทช์ เอซ เอ็มวีพี สตรีมเมอร์ คิล โค้ช"
+  condition_on_previous_text: true
   beam_size: 3
   # Candidate generation bounds (Step 2 pre-selection)
   min_candidates: 8
@@ -69,9 +72,9 @@ ollama:
   max_final_clips: 5
   min_viral_score: 7.0
   min_acceptable_score: 5.0
-  # 8 keyframes across the clip so Pass 2 sees full gameplay progression & facial reactions
-  keyframe_percentages: [0.04, 0.17, 0.31, 0.45, 0.59, 0.73, 0.87, 0.96]
-  keyframe_width: 960
+  # 6 keyframes at 640px wide so Pass 2 vision completes in ~10s without saturating 16GB VRAM
+  keyframe_percentages: [0.05, 0.22, 0.40, 0.60, 0.80, 0.95]
+  keyframe_width: 640
   unload_after_use: true
 
 obs_layout:
@@ -115,12 +118,20 @@ render:
   audio_bitrate: "192k"
   audio_sample_rate: 48000
   audio_crossfade_seconds: 0.025
-  # Modern Kanit Bold styling in TikTok/Shorts safe zone (1080x1920 PlayRes)
-  font_name: "Kanit"
-  subtitle_font_size: 68
-  subtitle_margin_v: 400
-  hook_font_size: 54
-  hook_margin_v: 145
+  # Modern IBM Plex Sans Thai styling (clean spacing, zero overlapping vowels/tone marks)
+  font_name: "IBM Plex Sans Thai"
+  subtitle_font_size: 66
+  subtitle_margin_v: 390
+  # Animated floating Hook Pill (shows for first 3.0s with elastic bounce-in & fade-out)
+  hook_font_size: 46
+  hook_margin_y: 195
+  hook_duration_seconds: 3.0
+  # Royalty-free TikTok meme BGM (ducked under voice via sidechaincompress) & SFX hits
+  bgm_enabled: true
+  bgm_volume: 0.16
+  bgm_include_credit: true
+  sfx_enabled: true
+  sfx_volume: 0.55
   # Optional fallback to libx264 if NVENC is unavailable
   allow_cpu_fallback: false
 

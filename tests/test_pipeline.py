@@ -578,16 +578,19 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
             self.assertTrue(any("[ZOOM_IN]" in m for m in markers))
             self.assertTrue(any("[SFX_HIT]" in m for m in markers))
 
-            # Verify SRT & ASS files
+            # Verify SRT & ASS files (animated floating Hook Pill only in preview_burn.ass)
             srt_text = Path(pkg["srt_path"]).read_text(encoding="utf-8")
             self.assertIn("โลว์แล้ว ยิงเลย", srt_text)
             ass_text = Path(pkg["ass_path"]).read_text(encoding="utf-8")
             self.assertIn("PlayResX: 1080", ass_text)
-            self.assertNotIn("HookBanner,,0,0,0,,ช็อตนี้ตึงจัด!", ass_text)
+            self.assertNotIn("ช็อตนี้ตึงจัด!", ass_text)
             burn_text = Path(pkg["burn_ass_path"]).read_text(encoding="utf-8")
-            self.assertIn("HookBanner,,0,0,0,,ช็อตนี้ตึงจัด!", burn_text)
+            self.assertIn("HookPillBg", burn_text)
+            self.assertIn("ช็อตนี้ตึงจัด!", burn_text)
+            self.assertIn(r"\fscx65\fscy65", burn_text)
+            self.assertIn("0:00:03.00,HookBanner", burn_text)
 
-            # Verify FFmpeg filtergraph & CPU fallback render flow
+            # Verify FFmpeg filtergraph with BGM ducking, SFX delay & CPU fallback render flow
             fg = step4_preview_render.build_ffmpeg_filtergraph(
                 timeline_segments=plan["timeline_segments"],
                 media_info=step1_data["media_info"],
@@ -596,10 +599,15 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
                 audio_cfg=cfg["audio"],
                 fonts_dir="../../../fonts",
                 render_cfg=cfg["render"],
+                total_duration=plan["total_duration"],
+                has_bgm=True,
+                sfx_events=[(1.2, tmp / "boom.wav")],
             )
             self.assertIn("highpass=f=80", fg)
             self.assertIn("loudnorm=I=-14:TP=-1.5:LRA=11", fg)
             self.assertIn("aresample=48000", fg)
+            self.assertIn("sidechaincompress", fg)
+            self.assertIn("adelay=1200|1200", fg)
             self.assertIn("afade=t=in", fg)
             self.assertIn("setsar=1", fg)
             self.assertIn("vstack=inputs=2", fg)
@@ -819,6 +827,36 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
             self.assertEqual(len(video_calls), 1)
             self.assertEqual(video_calls[0].kwargs["data"]["width"], 1080)
             self.assertEqual(video_calls[0].kwargs["data"]["height"], 1920)
+
+    def test_split_segments_on_word_gaps_and_bgm_selector(self) -> None:
+        raw_segs = [
+            {
+                "start": 10.0,
+                "end": 18.0,
+                "text": "โบร โหดจัด",
+                "words": [
+                    {"start": 10.0, "end": 10.3, "word": "โบร"},
+                    {"start": 14.5, "end": 15.2, "word": " โหดจัด"},
+                ],
+            }
+        ]
+        split = step1_audio_transcribe.split_segments_on_word_gaps(raw_segs, max_gap_seconds=0.40)
+        self.assertEqual(len(split), 2)
+        self.assertEqual(split[0]["text"], "โบร")
+        self.assertAlmostEqual(split[0]["end"], 10.3)
+        self.assertEqual(split[1]["text"], "โหดจัด")
+        self.assertAlmostEqual(split[1]["start"], 14.5)
+
+        with tempfile.TemporaryDirectory() as td:
+            bgm_root = Path(td)
+            (bgm_root / "funny").mkdir()
+            (bgm_root / "clutch").mkdir()
+            f_track = bgm_root / "funny" / "Monkeys.mp3"
+            c_track = bgm_root / "clutch" / "Mountain.mp3"
+            f_track.write_bytes(b"MP3")
+            c_track.write_bytes(b"MP3")
+            self.assertEqual(step4_preview_render.select_bgm_track(bgm_root, "funny_fail", "clip_01"), f_track)
+            self.assertEqual(step4_preview_render.select_bgm_track(bgm_root, "intense_clutch", "clip_01"), c_track)
 
 
 if __name__ == "__main__":

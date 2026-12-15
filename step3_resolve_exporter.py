@@ -206,19 +206,28 @@ def _build_timeline_subtitles(
 
     phrases: list[dict[str, Any]] = []
 
-    # Teaser phrase (only include intelligible phrases, avoiding cut fragments like "ST")
-    teaser_words = [w for w in mapped_words if w.get("is_teaser")]
-    teaser_text = " ".join(w["text"] for w in teaser_words).strip()
-    if teaser_words and len(teaser_text) >= 4:
-        teaser_clean = _coalesce_short_words(teaser_words)
-        phrases.append(
-            {
-                "start": round(teaser_clean[0]["start"], 3),
-                "end": round(teaser_clean[-1]["end"], 3),
-                "text": " ".join(w["text"] for w in teaser_clean).strip(),
-                "words": teaser_clean,
-            }
-        )
+    # Teaser phrase: prefer clean intelligible text from corrected_segments/transcript overlapping teaser
+    teaser_seg = next((ts for ts in timeline_segments if ts.get("is_teaser")), None)
+    if teaser_seg is not None:
+        ts_src_s = float(teaser_seg["source_start"])
+        ts_src_e = float(teaser_seg["source_end"])
+        ts_dur = float(teaser_seg["timeline_end"])
+        overlapping_cues = [
+            str(seg.get("text", "")).strip()
+            for seg in (clip.get("corrected_segments") or transcript_segments)
+            if float(seg["end"]) > ts_src_s + 0.15 and float(seg["start"]) < ts_src_e - 0.15 and str(seg.get("text", "")).strip()
+        ]
+        if overlapping_cues:
+            teaser_line = " ".join(overlapping_cues).strip()
+            if len(teaser_line) <= 32 and len(teaser_line) >= 3:
+                phrases.append(
+                    {
+                        "start": 0.0,
+                        "end": round(ts_dur, 3),
+                        "text": teaser_line,
+                        "words": [{"start": 0.0, "end": round(ts_dur, 3), "text": teaser_line, "is_teaser": True}],
+                    }
+                )
 
     main_words = [w for w in mapped_words if not w.get("is_teaser")]
     corrected_segs = clip.get("corrected_segments") or []
@@ -232,10 +241,19 @@ def _build_timeline_subtitles(
             c_text = str(cseg["text"]).strip()
             if not c_text:
                 continue
+            # Filter isolated 1-char Whisper breath artifacts (e.g. stray "ะ" or punctuation)
+            if len(c_text) <= 1 and not c_text.isascii():
+                continue
 
             overlapping_words = [
-                w for w in main_words if w["end"] > c_start and w["start"] < c_end
+                w for w in main_words if w["end"] > c_start - 0.04 and w["start"] < c_end + 0.04
             ]
+            if overlapping_words:
+                # Clamp cue strictly to actual spoken word boundaries (never show during pre-speech silence)
+                c_start = max(c_start, overlapping_words[0]["start"])
+                c_end = min(c_end, overlapping_words[-1]["end"])
+                if c_end <= c_start + 0.08:
+                    continue
 
             # Split corrected text into display chunks and align timings
             tokens = c_text.split()
@@ -247,6 +265,8 @@ def _build_timeline_subtitles(
                     {"start": w["start"], "end": w["end"], "text": tok}
                     for tok, w in zip(tokens, overlapping_words)
                 ]
+            elif len(tokens) == 1:
+                aligned = [{"start": c_start, "end": c_end, "text": tokens[0]}]
             else:
                 # Distribute timings proportionally across character lengths within [c_start, c_end]
                 total_chars = max(1, sum(len(t) for t in tokens))
@@ -448,6 +468,19 @@ def generate_srt_content(subtitles: list[dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
+def _build_rounded_pill_drawing(width: int, height: int) -> str:
+    """Return an ASS \\p1 rounded capsule path in [0..width, 0..height] for centered \\an5\\pos."""
+    r = height // 2
+    return (
+        f"m {r} 0 l {width - r} 0 "
+        f"b {width} 0 {width} {r} {width} {r} "
+        f"b {width} {height} {width - r} {height} {width - r} {height} "
+        f"l {r} {height} "
+        f"b 0 {height} 0 {r} 0 {r} "
+        f"b 0 0 {r} 0 {r} 0"
+    )
+
+
 def generate_ass_content(
     subtitles: list[dict[str, Any]],
     render_cfg: dict[str, Any],
@@ -455,19 +488,17 @@ def generate_ass_content(
     hook_title: str | None = None,
     total_duration: float = 0.0,
 ) -> str:
-    """Generate modern TikTok/Shorts ASS word-pop subtitles inside safe zone (optional floating HookBanner)."""
+    """Generate clean Thai/English ASS subtitles + brief animated floating Hook Pill."""
     width = int(resolve_cfg.get("width", 1080))
     height = int(resolve_cfg.get("height", 1920))
-    font_name = str(render_cfg.get("font_name", "Kanit"))
-    sub_size = int(render_cfg.get("subtitle_font_size", 68))
-    sub_margin_v = int(render_cfg.get("subtitle_margin_v", 400))
-    hook_size = int(render_cfg.get("hook_font_size", 54))
-    hook_margin_v = int(render_cfg.get("hook_margin_v", 145))
+    font_name = str(render_cfg.get("font_name", "IBM Plex Sans Thai"))
+    sub_size = int(render_cfg.get("subtitle_font_size", 66))
+    sub_margin_v = int(render_cfg.get("subtitle_margin_v", 390))
+    hook_size = int(render_cfg.get("hook_font_size", 46))
+    hook_y = int(render_cfg.get("hook_margin_y", render_cfg.get("hook_margin_v", 195)))
+    hook_dur = float(render_cfg.get("hook_duration_seconds", 3.0))
 
-    # ASS color format is &HAABBGGRR:
-    # - Base subtitle: Crisp White (&H00FFFFFF) with Charcoal Outline (&H00121212) & Soft Shadow (&H96000000)
-    # - Active highlight: Warm Amber-Gold (&H0048D1FF == #FFD148)
-    # - Top Hook: Floating Warm Gold/White bold text with clean thick outline (no harsh black box)
+    # Bold=0 and Spacing=0 keep bundled Bold .ttf fonts crisp with zero Thai vowel/tone overlap
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -479,30 +510,49 @@ def generate_ass_content(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,&H0048D1FF,&H00121212,&H96000000,"
-        f"-1,0,0,0,100,100,1,0,1,5.5,3,2,70,70,{sub_margin_v},1\n"
-        f"Style: HookBanner,{font_name},{hook_size},&H0050E0FF,&H00FFFFFF,&H00101010,&HA0000000,"
-        f"-1,0,0,0,100,100,1,0,1,7,4,8,80,80,{hook_margin_v},1\n\n"
+        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,&H0048D1FF,&H00121212,&H90000000,"
+        f"0,0,0,0,100,100,0,0,1,3.8,2,2,70,70,{sub_margin_v},1\n"
+        f"Style: HookPillBg,Arial,20,&H2014141E,&H2014141E,&H1048D1FF,&H00000000,"
+        f"0,0,0,0,100,100,0,0,1,3,0,5,0,0,0,1\n"
+        f"Style: HookBanner,{font_name},{hook_size},&H00FFFFFF,&H00FFFFFF,&H00101010,&H00000000,"
+        f"0,0,0,0,100,100,0,0,1,1.5,1,5,40,40,0,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
     events: list[str] = []
     if hook_title and total_duration > 0:
+        show_dur = min(float(total_duration), max(1.2, hook_dur))
+        out_end_ms = int(round(show_dur * 1000))
+        out_start_ms = max(350, out_end_ms - 280)
+        anim_tags = (
+            rf"\an5\pos({width // 2},{hook_y})\fad(140,260)"
+            rf"\fscx65\fscy65\t(0,160,\fscx106\fscy106)\t(160,260,\fscx100\fscy100)"
+            rf"\t({out_start_ms},{out_end_ms},\fscx88\fscy88)"
+        )
+        # Estimate capsule width generously so Thai text never overflows the pill
+        pill_w = max(380, min(920, int(len(hook_title) * hook_size * 0.60) + 140))
+        pill_h = int(hook_size * 2.0)
+        pill_path = _build_rounded_pill_drawing(pill_w, pill_h)
+        hook_end_ts = _format_ass_ts(show_dur)
         events.append(
-            f"Dialogue: 2,0:00:00.00,{_format_ass_ts(total_duration)},HookBanner,,0,0,0,,"
-            f"{_escape_ass_text(hook_title)}"
+            f"Dialogue: 2,0:00:00.00,{hook_end_ts},HookPillBg,,0,0,0,,"
+            f"{{{anim_tags}\\p1}}{pill_path}{{\\p0}}"
+        )
+        events.append(
+            f"Dialogue: 3,0:00:00.00,{hook_end_ts},HookBanner,,0,0,0,,"
+            f"{{{anim_tags}}}{_escape_ass_text(hook_title)}"
         )
 
     for cue in subtitles:
         words = cue.get("words") or []
-        if not words:
+        if not words or len(words) == 1:
             s = _format_ass_ts(float(cue["start"]))
-            e = _format_ass_ts(max(float(cue["start"]) + 0.1, float(cue["end"])))
+            e = _format_ass_ts(max(float(cue["start"]) + 0.12, float(cue["end"])))
             events.append(f"Dialogue: 1,{s},{e},KaraokeWord,,0,0,0,,{_escape_ass_text(cue['text'])}")
             continue
 
-        # Emit smooth per-chunk active highlight lines in Warm Gold (#FFD148)
+        # Highlight spoken chunk cleanly in Warm Gold (#FFD148) without scaling Thai glyphs mid-line
         for active_idx, active_w in enumerate(words):
             w_start = float(active_w["start"])
             if active_idx + 1 < len(words):
@@ -515,9 +565,7 @@ def generate_ass_content(
                 clean_tok = _escape_ass_text(tok["text"])
                 if j == active_idx:
                     rendered_tokens.append(
-                        r"{\c&H0048D1FF&\fscx108\fscy108\t(0,90,\fscx100\fscy100)}"
-                        + clean_tok
-                        + r"{\c&H00FFFFFF&\fscx100\fscy100}"
+                        r"{\c&H0048D1FF&}" + clean_tok + r"{\c&H00FFFFFF&}"
                     )
                 else:
                     rendered_tokens.append(clean_tok)

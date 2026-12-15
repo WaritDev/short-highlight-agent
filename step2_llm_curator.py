@@ -23,8 +23,9 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 1. **The 2-Second Hook Rule:** Never start a clip with dead air, throat clearing, or slow rambling. Set `start_time` 0.3–0.5 seconds before the exact sentence or action that creates immediate curiosity, tension, or laughter.
 2. **Tight Endings:** Cut `end_time` immediately after the punchline, reaction, or clutch play finishes. Never leave trailing silence.
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
-4. **Thai Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). In `corrected_segments`, you MUST keep EVERY spoken transcript line inside `[start_time, end_time]` with its matching `start`/`end` timestamps and fix only the typos/slang. NEVER collapse multiple spoken lines into one summary line, and NEVER invent dialogue that was not spoken.
-5. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve should apply a `120% punch-in zoom` (on funny faces or sudden reactions) or trigger a `whoosh/boom SFX`. Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
+4. **Thai Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` with its matching `start`/`end` timestamps and fix only the typos/slang. NEVER collapse multiple spoken lines into one summary line, and NEVER invent dialogue that was not spoken.
+5. **Human, Trendy, Punchy Thai Hook Titles (`hook_options`):** Write hooks like a real top Thai gaming creator — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
+6. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve should apply a `120% punch-in zoom` (on funny faces or sudden reactions) or trigger a `whoosh/boom SFX`. Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
 
 ### OUTPUT FORMAT (STRICT JSON ONLY):
 Return a valid JSON object matching this exact schema. Do not include markdown fences or conversational text outside the JSON.
@@ -121,28 +122,61 @@ class OllamaClient:
         system_prompt: str,
         user_content: str | list[dict[str, Any]],
     ) -> dict[str, Any]:
-        """Send a text or multimodal chat request to Ollama and parse strict JSON output."""
+        """Send a text or multimodal chat request to Ollama (native /api/chat with think=False)."""
         import requests  # type: ignore
 
+        native_url = f"{self.root_url}/api/chat"
+        if isinstance(user_content, list):
+            text_parts: list[str] = []
+            images_b64: list[str] = []
+            for part in user_content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    text_parts.append(str(part.get("text", "")))
+                elif part.get("type") == "image_url":
+                    img_url = str((part.get("image_url") or {}).get("url", ""))
+                    if "," in img_url:
+                        images_b64.append(img_url.split(",", 1)[1])
+            native_user: dict[str, Any] = {"role": "user", "content": "\n".join(text_parts)}
+            if images_b64:
+                native_user["images"] = images_b64
+        else:
+            native_user = {"role": "user", "content": str(user_content)}
+
+        native_payload: dict[str, Any] = {
+            "model": self.model,
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"num_ctx": self.context_length, "temperature": self.temperature},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                native_user,
+            ],
+        }
+        response = requests.post(native_url, json=native_payload, timeout=self.timeout_seconds)
+        if response.status_code == 200:
+            body = response.json()
+            msg = body.get("message") or {}
+            content = str(msg.get("content", "")).strip()
+            if content:
+                return extract_json_payload(content)
+
+        # Fallback to OpenAI-compatible /v1/chat/completions
         url = f"{self.base_url}/chat/completions"
         payload: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
             "response_format": {"type": "json_object"},
-            "options": {"num_ctx": self.context_length},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
-        response = requests.post(url, json=payload, timeout=self.timeout_seconds)
-        if response.status_code >= 400 and "options" in payload:
-            # Retry without non-OpenAI `options` key if served behind a strict OpenAI proxy
-            payload.pop("options", None)
-            response = requests.post(url, json=payload, timeout=self.timeout_seconds)
-
-        response.raise_for_status()
-        body = response.json()
+        v1_resp = requests.post(url, json=payload, timeout=self.timeout_seconds)
+        v1_resp.raise_for_status()
+        body = v1_resp.json()
         choices = body.get("choices") or []
         if not choices:
             raise ValueError(f"Ollama returned no choices: {body}")
@@ -474,6 +508,107 @@ def filter_verified_clips(
     for idx, clip in enumerate(final, start=1):
         clip["clip_id"] = f"clip_{idx:02d}"
     return final
+
+
+def _polish_clip_lines_with_llm(
+    llm: OllamaClient,
+    clip: dict[str, Any],
+    segments: list[dict[str, Any]],
+    logger: logging.Logger | None = None,
+) -> None:
+    """Dedicated lightweight Pass 3: repair misheard Thai/English lines and polish hook titles."""
+    c_start = float(clip["start_time"])
+    c_end = float(clip["end_time"])
+    clip_segs = [
+        {
+            "id": idx,
+            "start": round(max(c_start, float(s["start"])), 3),
+            "end": round(min(c_end, float(s["end"])), 3),
+            "text": str(s["text"]).strip(),
+        }
+        for idx, s in enumerate(segments)
+        if s["end"] > c_start and s["start"] < c_end and str(s.get("text", "")).strip()
+    ]
+    if not clip_segs:
+        return
+
+    lines_text = "\n".join(
+        f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}): {s['text']}" for s in clip_segs
+    )
+    sys_msg = (
+        "You are a Thai gaming livestream subtitle proofreader and viral TikTok hook copywriter. "
+        "Return STRICT JSON ONLY: "
+        '{"repairs": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
+    )
+    user_msg = (
+        "Fix ONLY obvious Thai/English speech-to-text errors in each numbered line below "
+        "(e.g. 'บรู'->'โบร', 'ไอ้เก่ย'/'ไอ้เกี้ย' contextually, 'สกรน้ำ'->'สตรีม/สกรีม', English slang). "
+        "Do NOT translate English lines into Thai and do NOT merge/delete lines. Return one entry per id.\n"
+        "Also rewrite `hook_options` (3 options, max 24 chars each) to sound like a natural Thai gamer "
+        "(casual, funny, high-impact — NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI-sounding phrases).\n\n"
+        f"Current hooks: {json.dumps(clip.get('hook_options', []), ensure_ascii=False)}\n"
+        f"Lines:\n{lines_text}"
+    )
+
+    try:
+        resp = llm.chat_json(system_prompt=sys_msg, user_content=user_msg)
+    except Exception as exc:
+        if logger:
+            logger.warning("Transcript polish failed for %s (%s); keeping raw segments.", clip["clip_id"], exc)
+        return
+
+    repair_map = {}
+    for item in resp.get("repairs") or []:
+        if isinstance(item, dict) and "id" in item and str(item.get("text", "")).strip():
+            try:
+                repair_map[int(item["id"])] = str(item["text"]).strip()
+            except (TypeError, ValueError):
+                pass
+
+    polished: list[dict[str, Any]] = []
+    for s in clip_segs:
+        polished.append(
+            {
+                "start": s["start"],
+                "end": s["end"],
+                "text": repair_map.get(s["id"], s["text"]),
+            }
+        )
+    clip["corrected_segments"] = polished
+
+    new_hooks = [str(h).strip() for h in (resp.get("hook_options") or []) if str(h).strip()]
+    if new_hooks:
+        clip["hook_options"] = new_hooks[:3]
+
+
+def refine_curated_clips_transcripts(
+    config: dict[str, Any],
+    clips: list[dict[str, Any]],
+    refined_segments: list[dict[str, Any]],
+    client: OllamaClient | None = None,
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
+    """Run focused Pass 3 line-by-line Thai/English repair on precision-transcribed clip segments."""
+    if not clips or not refined_segments:
+        return clips
+
+    ollama_cfg = config.get("ollama", {})
+    llm = client or OllamaClient(
+        base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
+        model=str(ollama_cfg.get("model", "gemma4:12b")),
+        context_length=int(ollama_cfg.get("context_length", 32768)),
+        temperature=0.15,
+        timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
+        logger=logger,
+    )
+    try:
+        for clip in clips:
+            _polish_clip_lines_with_llm(llm, clip, refined_segments, logger=logger)
+    finally:
+        if bool(ollama_cfg.get("unload_after_use", True)):
+            llm.unload_model()
+        release_cuda_memory(logger=logger)
+    return clips
 
 
 def run_step2(

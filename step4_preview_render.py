@@ -22,6 +22,55 @@ def _escape_filter_path(path_str: str) -> str:
     return path_str.replace("\\", "/").replace(":", r"\:")
 
 
+def select_bgm_track(
+    bgm_dir: Path | None,
+    category: str,
+    clip_id: str,
+) -> Path | None:
+    """Choose a mood-matched royalty-free meme BGM track deterministically by clip category."""
+    if bgm_dir is None or not bgm_dir.is_dir():
+        return None
+    exts = {".mp3", ".wav", ".ogg", ".m4a"}
+    cat_lower = category.lower()
+    sub_folder = "clutch" if "clutch" in cat_lower else "funny"
+    candidates = sorted(
+        p for p in (bgm_dir / sub_folder).glob("*") if p.is_file() and p.suffix.lower() in exts
+    )
+    if not candidates:
+        candidates = sorted(p for p in bgm_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+    if not candidates:
+        return None
+    digits = "".join(ch for ch in clip_id if ch.isdigit())
+    idx = (int(digits) - 1) if digits else sum(ord(c) for c in clip_id)
+    return candidates[idx % len(candidates)]
+
+
+def collect_sfx_events(
+    sfx_dir: Path | None,
+    timeline_markers: list[dict[str, Any]],
+    total_duration: float,
+    max_hits: int = 4,
+) -> list[tuple[float, Path]]:
+    """Map [SFX_HIT] and [ZOOM_IN] timeline markers to local boom/whoosh WAV assets."""
+    if sfx_dir is None or not sfx_dir.is_dir():
+        return []
+    boom_wav = sfx_dir / "boom.wav"
+    whoosh_wav = sfx_dir / "whoosh.wav"
+    events: list[tuple[float, Path]] = []
+    for mk in timeline_markers:
+        label = str(mk.get("label", "")).upper()
+        t = float(mk.get("timeline_time", 0.0))
+        if t <= 0.1 or t >= max(0.2, total_duration - 0.2):
+            continue
+        if "SFX" in label and boom_wav.is_file():
+            events.append((t, boom_wav))
+        elif "ZOOM" in label and whoosh_wav.is_file():
+            events.append((t, whoosh_wav))
+        if len(events) >= max_hits:
+            break
+    return events
+
+
 def build_ffmpeg_filtergraph(
     timeline_segments: list[dict[str, Any]],
     media_info: dict[str, Any],
@@ -31,22 +80,29 @@ def build_ffmpeg_filtergraph(
     ass_filename: str = "preview_burn.ass",
     fonts_dir: str | None = None,
     render_cfg: dict[str, Any] | None = None,
+    total_duration: float | None = None,
+    has_bgm: bool = False,
+    sfx_events: list[tuple[float, Path]] | None = None,
 ) -> str:
-    """Construct the complete FFmpeg filter_complex script for 9:16 jump-cut + mastering + burn-in."""
+    """Construct the complete FFmpeg filter_complex script for 9:16 jump-cut + mastering + BGM/SFX + burn-in."""
     if not timeline_segments:
         raise ValueError("Cannot build filtergraph with empty timeline_segments.")
 
     render_cfg = render_cfg or {}
+    sfx_events = sfx_events or []
     n_segs = len(timeline_segments)
     out_w = int(resolve_cfg.get("width", 1080))
     out_h = int(resolve_cfg.get("height", 1920))
     fps = int(resolve_cfg.get("fps", 60))
     audio_sr = int(render_cfg.get("audio_sample_rate", 48000))
+    clip_dur = float(total_duration or sum(float(s.get("duration", 0.0)) for s in timeline_segments))
 
     mic_order = int(media_info.get("mic_audio_order", 0))
     game_order = media_info.get("game_audio_order")
     has_game_track = game_order is not None and int(game_order) != mic_order
     game_mix_vol = float(audio_cfg.get("game_mix_volume", 0.35))
+    bgm_vol = float(render_cfg.get("bgm_volume", 0.16))
+    sfx_vol = float(render_cfg.get("sfx_volume", 0.55))
 
     lines: list[str] = []
 
@@ -119,26 +175,64 @@ def build_ffmpeg_filtergraph(
             f"crop={out_w}:{out_h}[vlayout];"
         )
 
-    # 3. Lock SAR 1:1, normalize FPS, and burn-in ASS hook banner + Kanit subtitles
+    # 3. Lock SAR 1:1, normalize FPS, and burn-in ASS animated hook pill + clean Thai subtitles
     ass_filter = f"ass={ass_filename}"
     if fonts_dir:
         ass_filter += f":fontsdir={_escape_filter_path(fonts_dir)}"
     lines.append(f"[vlayout]setsar=1,fps={fps},{ass_filter},format=yuv420p[vout];")
 
-    # 4. Audio mastering on mic track (and optional attenuated game audio mix) locked to 48kHz
+    # 4. Audio mastering on mic track (48kHz stereo) + optional game track, ducked meme BGM, and SFX
     lines.append(
         "[mraw]highpass=f=80,"
         "acompressor=threshold=-18dB:ratio=3.5:attack=10:release=120,"
-        f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample={audio_sr}[mmaster];"
+        f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample={audio_sr},aformat=channel_layouts=stereo[mmaster];"
     )
     if has_game_track:
         lines.append(
-            f"[graw]volume={game_mix_vol:.2f},aresample={audio_sr}[gatten];"
-            "[mmaster][gatten]amix=inputs=2:duration=first:normalize=0,"
+            f"[graw]volume={game_mix_vol:.2f},aresample={audio_sr},aformat=channel_layouts=stereo[gatten];"
+            "[mmaster][gatten]amix=inputs=2:duration=first:normalize=0[voice_mix];"
+        )
+        voice_node = "[voice_mix]"
+    else:
+        voice_node = "[mmaster]"
+
+    mix_inputs: list[str] = []
+    next_input_idx = 1
+
+    if has_bgm:
+        lines.append(f"{voice_node}asplit=2[voice_out][voice_sc];")
+        mix_inputs.append("[voice_out]")
+        bgm_fade_out_st = max(0.0, clip_dur - 0.8)
+        lines.append(
+            f"[{next_input_idx}:a]atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.35,afade=t=out:st={bgm_fade_out_st:.3f}:d=0.8,"
+            f"volume={bgm_vol:.2f},aresample={audio_sr},aformat=channel_layouts=stereo[bgm_pre];"
+        )
+        lines.append(
+            "[bgm_pre][voice_sc]sidechaincompress=threshold=0.03:ratio=5:attack=25:release=350[bgm_duck];"
+        )
+        mix_inputs.append("[bgm_duck]")
+        next_input_idx += 1
+    else:
+        mix_inputs.append(voice_node)
+
+    for s_idx, (sfx_time, _) in enumerate(sfx_events):
+        delay_ms = max(0, int(round(sfx_time * 1000)))
+        lines.append(
+            f"[{next_input_idx}:a]aresample={audio_sr},aformat=channel_layouts=stereo,"
+            f"volume={sfx_vol:.2f},adelay={delay_ms}|{delay_ms},apad=whole_dur={clip_dur:.3f},"
+            f"atrim=0:{clip_dur:.3f}[sfx{s_idx}];"
+        )
+        mix_inputs.append(f"[sfx{s_idx}]")
+        next_input_idx += 1
+
+    if len(mix_inputs) == 1:
+        lines.append(f"{mix_inputs[0]}alimiter=limit=-1.0dB[aout]")
+    else:
+        lines.append(
+            f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0,"
             "alimiter=limit=-1.0dB[aout]"
         )
-    else:
-        lines.append("[mmaster]alimiter=limit=-1.0dB[aout]")
 
     return "\n".join(lines)
 
@@ -151,6 +245,8 @@ def build_ffmpeg_render_command(
     render_cfg: dict[str, Any],
     use_cpu_fallback: bool = False,
     filter_text: str | None = None,
+    bgm_path: Path | None = None,
+    sfx_events: list[tuple[float, Path]] | None = None,
 ) -> list[str]:
     """Build the FFmpeg command for h264_nvenc (or libx264 fallback) MP4 encoding."""
     audio_codec = str(render_cfg.get("audio_codec", "aac"))
@@ -173,11 +269,18 @@ def build_ffmpeg_render_command(
     else:
         filter_args = ["-/filter_complex", filter_script_name]
 
+    extra_inputs: list[str] = []
+    if bgm_path is not None:
+        extra_inputs.extend(["-stream_loop", "-1", "-i", str(bgm_path)])
+    for _, sfx_path in sfx_events or []:
+        extra_inputs.extend(["-i", str(sfx_path)])
+
     return [
         ffmpeg_bin,
         "-y",
         "-i",
         str(video_path),
+        *extra_inputs,
         *filter_args,
         "-map",
         "[vout]",
@@ -204,9 +307,10 @@ def render_clip_preview(
     config: dict[str, Any],
     output_dir: Path,
     logger: logging.Logger | None = None,
-) -> Path:
-    """Render a single 9:16 preview MP4 clip into output_dir."""
+) -> tuple[Path, str | None]:
+    """Render a single 9:16 preview MP4 clip into output_dir, returning (mp4_path, bgm_name)."""
     paths_cfg = config.get("paths", {})
+    resolved_paths = config.get("resolved_paths", {})
     obs_layout = config.get("obs_layout", {})
     resolve_cfg = config.get("resolve_export", {})
     audio_cfg = config.get("audio", {})
@@ -219,18 +323,35 @@ def render_clip_preview(
     package_name = package["package_name"]
     video_path = Path(media_info["video_path"])
     timeline_plan = package["timeline_plan"]
+    total_dur = float(timeline_plan.get("total_duration", 0.0))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     output_mp4 = output_dir / f"{package_name}.mp4"
 
     burn_ass = Path(package["burn_ass_path"])
-    fonts_path = config.get("resolved_paths", {}).get("fonts_dir")
+    fonts_path = resolved_paths.get("fonts_dir")
     fonts_dir_arg: str | None = None
     if fonts_path and Path(fonts_path).is_dir():
         try:
             fonts_dir_arg = os.path.relpath(Path(fonts_path), package_dir).replace("\\", "/")
         except ValueError:
             fonts_dir_arg = str(Path(fonts_path).resolve())
+
+    bgm_path: Path | None = None
+    if bool(render_cfg.get("bgm_enabled", True)):
+        bgm_path = select_bgm_track(
+            bgm_dir=resolved_paths.get("bgm_dir"),
+            category=str(package["clip"].get("category", "funny_fail")),
+            clip_id=str(package["clip"].get("clip_id", "clip_01")),
+        )
+
+    sfx_events: list[tuple[float, Path]] = []
+    if bool(render_cfg.get("sfx_enabled", True)):
+        sfx_events = collect_sfx_events(
+            sfx_dir=resolved_paths.get("sfx_dir"),
+            timeline_markers=timeline_plan.get("timeline_markers", []),
+            total_duration=total_dur,
+        )
 
     filter_script_path = package_dir / "render_filter.txt"
     filter_text = build_ffmpeg_filtergraph(
@@ -242,6 +363,9 @@ def render_clip_preview(
         ass_filename=burn_ass.name,
         fonts_dir=fonts_dir_arg,
         render_cfg=render_cfg,
+        total_duration=total_dur,
+        has_bgm=bgm_path is not None,
+        sfx_events=sfx_events,
     )
     filter_script_path.write_text(filter_text, encoding="utf-8")
 
@@ -253,9 +377,16 @@ def render_clip_preview(
         render_cfg=render_cfg,
         use_cpu_fallback=False,
         filter_text=filter_text,
+        bgm_path=bgm_path,
+        sfx_events=sfx_events,
     )
     if logger:
-        logger.info("Rendering 9:16 preview MP4 -> %s", output_mp4)
+        logger.info(
+            "Rendering 9:16 preview MP4 -> %s (bgm=%s, sfx=%d)",
+            output_mp4,
+            bgm_path.name if bgm_path else "none",
+            len(sfx_events),
+        )
 
     try:
         run_command(cmd, cwd=package_dir, logger=logger)
@@ -271,12 +402,14 @@ def render_clip_preview(
                 render_cfg=render_cfg,
                 use_cpu_fallback=True,
                 filter_text=filter_text,
+                bgm_path=bgm_path,
+                sfx_events=sfx_events,
             )
             run_command(cpu_cmd, cwd=package_dir, logger=logger)
         else:
             raise
 
-    return output_mp4
+    return output_mp4, (bgm_path.stem.replace("_", " ") if bgm_path else None)
 
 
 def run_step4(
@@ -291,16 +424,22 @@ def run_step4(
     run_dir.mkdir(parents=True, exist_ok=True)
     media_info = step3_data["media_info"]
     packages = step3_data.get("packages") or []
+    include_credit = bool(config.get("render", {}).get("bgm_include_credit", True))
 
     rendered_clips: list[dict[str, Any]] = []
     for pkg in packages:
-        mp4_path = render_clip_preview(
+        mp4_path, bgm_title = render_clip_preview(
             package=pkg,
             media_info=media_info,
             config=config,
             output_dir=output_dir,
             logger=logger,
         )
+        caption = str(pkg["clip"].get("caption_and_hashtags", "")).strip()
+        if bgm_title and include_credit:
+            credit_line = f'Music: "{bgm_title}" Kevin MacLeod (incompetech.com) CC-BY 4.0'
+            if credit_line not in caption:
+                caption = f"{caption}\n{credit_line}".strip()
         size_mb = round(mp4_path.stat().st_size / (1024 * 1024), 2) if mp4_path.exists() else 0.0
         rendered_clips.append(
             {
@@ -309,7 +448,8 @@ def run_step4(
                 "viral_score": pkg["clip"]["viral_score"],
                 "category": pkg["clip"]["category"],
                 "hook_options": pkg["clip"]["hook_options"],
-                "caption_and_hashtags": pkg["clip"]["caption_and_hashtags"],
+                "caption_and_hashtags": caption,
+                "bgm_track": bgm_title,
                 "fcpxml_path": pkg["fcpxml_path"],
                 "srt_path": pkg["srt_path"],
                 "ass_path": pkg["ass_path"],

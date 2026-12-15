@@ -212,6 +212,8 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         "history_file",
         "log_dir",
         "fonts_dir",
+        "bgm_dir",
+        "sfx_dir",
         "system_prompt_file",
     ):
         val = paths_cfg.get(key)

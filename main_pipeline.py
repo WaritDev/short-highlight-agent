@@ -11,9 +11,11 @@ Execution order (strictly sequential for 16GB VRAM safety):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import html
 import logging
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -27,8 +29,8 @@ from pipeline_utils import (
     setup_logger,
     wsl_to_windows_path,
 )
-from step1_audio_transcribe import is_file_unlocked, run_step1
-from step2_llm_curator import run_step2
+from step1_audio_transcribe import is_file_unlocked, retranscribe_clip_windows, run_step1
+from step2_llm_curator import refine_curated_clips_transcripts, run_step2
 from step3_resolve_exporter import run_step3
 from step4_preview_render import run_step4
 
@@ -87,6 +89,22 @@ def build_telegram_report_html(
     return "\n".join(lines).strip()
 
 
+@contextlib.contextmanager
+def _force_ipv4_for_telegram():
+    """Prefer IPv4 for Telegram uploads to avoid Windows IPv6 PMTU stalls on large MP4s."""
+    try:
+        import urllib3.util.connection as urllib3_conn  # type: ignore
+    except ImportError:
+        yield
+        return
+    orig_gai = urllib3_conn.allowed_gai_family
+    urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+    try:
+        yield
+    finally:
+        urllib3_conn.allowed_gai_family = orig_gai
+
+
 def send_telegram_delivery(
     telegram_cfg: dict[str, Any],
     media_info: dict[str, Any],
@@ -112,71 +130,73 @@ def send_telegram_delivery(
     api_base = f"https://api.telegram.org/bot{bot_token}"
     report_html = build_telegram_report_html(media_info, clips)
 
-    for chunk in _chunk_text(report_html):
-        resp = requests.post(
-            f"{api_base}/sendMessage",
-            json={
-                "chat_id": chat_id,
-                "text": chunk,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=30,
-        )
-        resp.raise_for_status()
-
-    max_upload_mb = float(telegram_cfg.get("max_upload_mb", 48.0))
-    for clip in clips:
-        mp4_str = clip.get("mp4_path")
-        if not mp4_str:
-            continue
-        mp4_path = Path(mp4_str)
-        if not mp4_path.exists():
-            continue
-
-        size_mb = mp4_path.stat().st_size / (1024 * 1024)
-        if size_mb > max_upload_mb:
-            msg = (
-                f"⚠️ {clip['clip_id']} preview is {size_mb:.1f} MB (exceeds {max_upload_mb:.0f} MB "
-                f"Telegram bot limit). Saved locally at:\n{wsl_to_windows_path(str(mp4_path))}"
-            )
-            requests.post(
+    with _force_ipv4_for_telegram():
+        for chunk in _chunk_text(report_html):
+            resp = requests.post(
                 f"{api_base}/sendMessage",
-                json={"chat_id": chat_id, "text": msg},
+                json={
+                    "chat_id": chat_id,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
                 timeout=30,
-            ).raise_for_status()
-            continue
+            )
+            resp.raise_for_status()
 
-        resolve_cfg = resolve_cfg or {}
-        video_width = int(resolve_cfg.get("width", 1080))
-        video_height = int(resolve_cfg.get("height", 1920))
-        clip_duration = max(1, int(round(float(clip.get("duration", 0)))))
-        hook_preview = (clip.get("hook_options") or [""])[0]
-        caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
-        for attempt in range(2):
-            try:
-                with mp4_path.open("rb") as fh:
-                    resp = requests.post(
-                        f"{api_base}/sendVideo",
-                        data={
-                            "chat_id": chat_id,
-                            "caption": caption,
-                            "width": video_width,
-                            "height": video_height,
-                            "duration": clip_duration,
-                            "supports_streaming": "true",
-                        },
-                        files={"video": (mp4_path.name, fh, "video/mp4")},
-                        timeout=300,
-                    )
-                    resp.raise_for_status()
-                break
-            except Exception as exc:
-                if attempt == 0:
-                    if logger:
-                        logger.warning("Retrying Telegram sendVideo for %s after error: %s", mp4_path.name, exc)
-                else:
-                    raise
+        max_upload_mb = float(telegram_cfg.get("max_upload_mb", 48.0))
+        for clip in clips:
+            mp4_str = clip.get("mp4_path")
+            if not mp4_str:
+                continue
+            mp4_path = Path(mp4_str)
+            if not mp4_path.exists():
+                continue
+
+            size_mb = mp4_path.stat().st_size / (1024 * 1024)
+            if size_mb > max_upload_mb:
+                msg = (
+                    f"⚠️ {clip['clip_id']} preview is {size_mb:.1f} MB (exceeds {max_upload_mb:.0f} MB "
+                    f"Telegram bot limit). Saved locally at:\n{wsl_to_windows_path(str(mp4_path))}"
+                )
+                requests.post(
+                    f"{api_base}/sendMessage",
+                    json={"chat_id": chat_id, "text": msg},
+                    timeout=30,
+                ).raise_for_status()
+                continue
+
+            resolve_cfg = resolve_cfg or {}
+            video_width = int(resolve_cfg.get("width", 1080))
+            video_height = int(resolve_cfg.get("height", 1920))
+            clip_duration = max(1, int(round(float(clip.get("duration", 0)))))
+            hook_preview = (clip.get("hook_options") or [""])[0]
+            caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
+            for attempt in range(3):
+                try:
+                    with mp4_path.open("rb") as fh:
+                        resp = requests.post(
+                            f"{api_base}/sendVideo",
+                            data={
+                                "chat_id": chat_id,
+                                "caption": caption,
+                                "width": video_width,
+                                "height": video_height,
+                                "duration": clip_duration,
+                                "supports_streaming": "true",
+                            },
+                            files={"video": (mp4_path.name, fh, "video/mp4")},
+                            headers={"Connection": "close"},
+                            timeout=120,
+                        )
+                        resp.raise_for_status()
+                    break
+                except Exception as exc:
+                    if attempt < 2:
+                        if logger:
+                            logger.warning("Retrying Telegram sendVideo for %s after error: %s", mp4_path.name, exc)
+                    else:
+                        raise
 
     if logger:
         logger.info("Telegram delivery completed for %d clips.", len(clips))
@@ -303,6 +323,28 @@ def run_pipeline(
         run_dir=run_dir,
         logger=logger,
     )
+
+    # Step 2b (Precision Polish): Optionally re-transcribe selected clips if precision_model_size
+    # is set, then ALWAYS run focused Pass 3 line-by-line Thai/English repair via gemma4:12b
+    mic_wav_str = step1_data.get("mic_wav_path")
+    selected_clips = step2_data.get("selected_clips") or []
+    if selected_clips:
+        whisper_cfg = config.get("whisper", {})
+        if whisper_cfg.get("precision_model_size") and mic_wav_str and Path(mic_wav_str).exists():
+            refined_segs = retranscribe_clip_windows(
+                wav_path=Path(mic_wav_str),
+                clips=selected_clips,
+                whisper_cfg=whisper_cfg,
+                logger=logger,
+            )
+            if refined_segs:
+                step1_data["transcript_segments"] = refined_segs
+        refine_curated_clips_transcripts(
+            config=config,
+            clips=selected_clips,
+            refined_segments=step1_data.get("transcript_segments") or [],
+            logger=logger,
+        )
 
     # Step 3: DaVinci Resolve FCPXML 1.9 + SRT + ASS export
     step3_data = run_step3(

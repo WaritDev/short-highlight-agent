@@ -178,10 +178,55 @@ def _parse_fps(rate_str: str | None) -> float:
         return 60.0
 
 
+def _are_audio_tracks_identical(
+    video_path: Path,
+    track_a: int,
+    track_b: int,
+    duration: float,
+    ffmpeg_bin: str = "ffmpeg",
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Detect whether two OBS audio tracks contain identical PCM audio (avoid self-mix phasing)."""
+    if track_a == track_b or not video_path.exists():
+        return False
+    probe_start = min(5.0, max(0.0, duration * 0.25))
+    probe_dur = min(10.0, max(1.0, duration - probe_start))
+    hashes: list[str] = []
+    for idx in (track_a, track_b):
+        try:
+            res = run_command(
+                [
+                    ffmpeg_bin,
+                    "-v",
+                    "quiet",
+                    "-ss",
+                    f"{probe_start:.2f}",
+                    "-t",
+                    f"{probe_dur:.2f}",
+                    "-i",
+                    str(video_path),
+                    "-map",
+                    f"0:a:{idx}",
+                    "-f",
+                    "md5",
+                    "-",
+                ],
+                logger=logger,
+            )
+            out = (res.stdout or "").strip()
+            if not out.startswith("MD5="):
+                return False
+            hashes.append(out)
+        except Exception:
+            return False
+    return len(hashes) == 2 and hashes[0] == hashes[1]
+
+
 def probe_media(
     video_path: Path,
     audio_cfg: dict[str, Any] | None = None,
     ffprobe_bin: str = "ffprobe",
+    ffmpeg_bin: str = "ffmpeg",
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
     """Inspect video resolution, fps, duration, and audio tracks using ffprobe."""
@@ -250,6 +295,17 @@ def probe_media(
         else:
             fallback_order = 0 if mic_order != 0 else 1
             game_order = fallback_order if fallback_order < len(audio_streams) else None
+
+        if game_order is not None and _are_audio_tracks_identical(
+            video_path, mic_order, game_order, duration, ffmpeg_bin=ffmpeg_bin, logger=logger
+        ):
+            if logger:
+                logger.info(
+                    "OBS tracks %d and %d have identical audio; treating as single-mix audio.",
+                    mic_order + 1,
+                    game_order + 1,
+                )
+            game_order = None
 
     return {
         "video_path": str(video_path.resolve()),
@@ -503,10 +559,59 @@ def _register_windows_cuda_dll_dirs() -> None:
                 pass
 
 
+def split_segments_on_word_gaps(
+    segments: list[dict[str, Any]],
+    max_gap_seconds: float = 0.40,
+) -> list[dict[str, Any]]:
+    """Split Whisper segments across internal pauses > max_gap_seconds so subtitles stay tight."""
+    out: list[dict[str, Any]] = []
+    for seg in segments:
+        words = seg.get("words") or []
+        if not words:
+            if str(seg.get("text", "")).strip():
+                out.append(seg)
+            continue
+
+        groups: list[list[dict[str, Any]]] = [[dict(words[0])]]
+        for raw_w in words[1:]:
+            w = dict(raw_w)
+            prev_w = groups[-1][-1]
+            word_text = str(w.get("word", ""))
+            is_word_boundary = word_text.startswith((" ", "\t", "\n"))
+            gap = float(w["start"]) - float(prev_w["end"])
+            # Only split on pauses at real word boundaries (never slice inside a Thai word!)
+            if is_word_boundary and gap > max_gap_seconds:
+                groups.append([w])
+            else:
+                groups[-1].append(w)
+
+        for grp in groups:
+            text = (
+                str(seg.get("text", "")).strip()
+                if len(groups) == 1 and str(seg.get("text", "")).strip()
+                else "".join(str(w.get("word", "")) for w in grp).strip()
+            )
+            if not text:
+                continue
+            g_start = round(float(grp[0]["start"]), 3)
+            g_end = round(max(g_start + 0.08, float(grp[-1]["end"])), 3)
+            out.append(
+                {
+                    "start": g_start,
+                    "end": g_end,
+                    "text": text,
+                    "words": grp,
+                }
+            )
+    return out
+
+
 def transcribe_audio_with_whisper(
     wav_path: Path,
     whisper_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
+    time_offset: float = 0.0,
+    audio_override: Any = None,
 ) -> list[dict[str, Any]]:
     """Run faster-whisper with word timestamps and immediately release CUDA VRAM afterward."""
     _register_windows_cuda_dll_dirs()
@@ -531,8 +636,8 @@ def transcribe_audio_with_whisper(
     model = WhisperModel(model_size, device=device, compute_type=compute_type)
     segments_out: list[dict[str, Any]] = []
     try:
-        audio_input: Any = str(wav_path)
-        if wav_path.exists():
+        audio_input: Any = audio_override if audio_override is not None else str(wav_path)
+        if audio_override is None and wav_path.exists():
             sr, wav_audio = _read_wav_mono_float32(wav_path)
             if sr == 16000:
                 audio_input = wav_audio
@@ -542,6 +647,8 @@ def transcribe_audio_with_whisper(
             "vad_filter": vad_filter,
             "beam_size": beam_size,
         }
+        if "multilingual" in whisper_cfg:
+            transcribe_kwargs["multilingual"] = bool(whisper_cfg["multilingual"])
         if "condition_on_previous_text" in whisper_cfg:
             transcribe_kwargs["condition_on_previous_text"] = bool(
                 whisper_cfg["condition_on_previous_text"]
@@ -569,16 +676,16 @@ def transcribe_audio_with_whisper(
             for word in getattr(seg, "words", None) or []:
                 words_list.append(
                     {
-                        "start": round(float(word.start), 3),
-                        "end": round(float(word.end), 3),
+                        "start": round(float(word.start) + time_offset, 3),
+                        "end": round(float(word.end) + time_offset, 3),
                         "word": str(word.word),
                         "probability": round(float(getattr(word, "probability", 1.0)), 3),
                     }
                 )
             segments_out.append(
                 {
-                    "start": round(float(seg.start), 3),
-                    "end": round(float(seg.end), 3),
+                    "start": round(float(seg.start) + time_offset, 3),
+                    "end": round(float(seg.end) + time_offset, 3),
                     "text": str(seg.text).strip(),
                     "words": words_list,
                 }
@@ -588,9 +695,93 @@ def transcribe_audio_with_whisper(
         del model
         release_cuda_memory(logger=logger)
 
+    tight_segments = split_segments_on_word_gaps(segments_out, max_gap_seconds=0.40)
     if logger:
-        logger.info("Whisper transcription complete: %d speech segments.", len(segments_out))
-    return segments_out
+        logger.info("Whisper transcription complete: %d speech segments.", len(tight_segments))
+    return tight_segments
+
+
+def retranscribe_clip_windows(
+    wav_path: Path,
+    clips: list[dict[str, Any]],
+    whisper_cfg: dict[str, Any],
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
+    """Run high-precision large-v3 multilingual Whisper pass ONLY on the final 2-5 selected clips."""
+    precision_model = str(whisper_cfg.get("precision_model_size") or "").strip()
+    if not precision_model or not wav_path.exists() or not clips:
+        return []
+
+    _register_windows_cuda_dll_dirs()
+    from faster_whisper import WhisperModel  # type: ignore
+
+    sr, wav_audio = _read_wav_mono_float32(wav_path)
+    if sr <= 0 or wav_audio.size == 0:
+        return []
+
+    device = str(whisper_cfg.get("device", "cuda"))
+    compute_type = str(whisper_cfg.get("compute_type", "float16"))
+    language = str(whisper_cfg.get("language", "th"))
+
+    if logger:
+        logger.info(
+            "Running high-precision Whisper (%s, multilingual=%s) on %d selected clips...",
+            precision_model,
+            bool(whisper_cfg.get("precision_multilingual", True)),
+            len(clips),
+        )
+
+    model = WhisperModel(precision_model, device=device, compute_type=compute_type)
+    refined_segments: list[dict[str, Any]] = []
+    try:
+        for clip in clips:
+            c_start = max(0.0, float(clip["start_time"]))
+            c_end = float(clip["end_time"])
+            i0 = max(0, int(c_start * sr))
+            i1 = min(len(wav_audio), int(c_end * sr))
+            if i1 <= i0 + sr * 0.3:
+                continue
+
+            slice_audio = wav_audio[i0:i1]
+            kwargs: dict[str, Any] = {
+                "language": language,
+                "word_timestamps": True,
+                "vad_filter": True,
+                "beam_size": 5,
+                "multilingual": bool(whisper_cfg.get("precision_multilingual", True)),
+                "condition_on_previous_text": False,
+            }
+            if whisper_cfg.get("initial_prompt"):
+                kwargs["initial_prompt"] = str(whisper_cfg["initial_prompt"])
+            if isinstance(whisper_cfg.get("vad_parameters"), dict):
+                kwargs["vad_parameters"] = whisper_cfg["vad_parameters"]
+
+            segs_iter, _ = model.transcribe(slice_audio, **kwargs)
+            clip_raw: list[dict[str, Any]] = []
+            for seg in segs_iter:
+                words_list = [
+                    {
+                        "start": round(float(w.start) + c_start, 3),
+                        "end": round(float(w.end) + c_start, 3),
+                        "word": str(w.word),
+                        "probability": round(float(getattr(w, "probability", 1.0)), 3),
+                    }
+                    for w in (getattr(seg, "words", None) or [])
+                ]
+                clip_raw.append(
+                    {
+                        "start": round(float(seg.start) + c_start, 3),
+                        "end": round(float(seg.end) + c_start, 3),
+                        "text": str(seg.text).strip(),
+                        "words": words_list,
+                    }
+                )
+            refined_segments.extend(split_segments_on_word_gaps(clip_raw, max_gap_seconds=0.40))
+    finally:
+        del model
+        release_cuda_memory(logger=logger)
+
+    return refined_segments
 
 
 def _max_db_in_window(
@@ -807,7 +998,13 @@ def run_step1(
         return None
 
     run_dir.mkdir(parents=True, exist_ok=True)
-    media_info = probe_media(video_path, audio_cfg=audio_cfg, ffprobe_bin=ffprobe_bin, logger=logger)
+    media_info = probe_media(
+        video_path,
+        audio_cfg=audio_cfg,
+        ffprobe_bin=ffprobe_bin,
+        ffmpeg_bin=ffmpeg_bin,
+        logger=logger,
+    )
 
     mic_wav_path = run_dir / "mic_clean.wav"
     extract_mic_wav(
