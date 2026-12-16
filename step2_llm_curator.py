@@ -9,9 +9,11 @@ Pass 2: Extracts 4 keyframes per clip (0%, 35%, 70%, 95%) via FFmpeg and sends t
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +25,9 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 1. **The 2-Second Hook Rule:** Never start a clip with dead air, throat clearing, or slow rambling. Set `start_time` 0.3–0.5 seconds before the exact sentence or action that creates immediate curiosity, tension, or laughter.
 2. **Tight Endings:** Cut `end_time` immediately after the punchline, reaction, or clutch play finishes. Never leave trailing silence.
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
-4. **Thai Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` with its matching `start`/`end` timestamps and fix only the typos/slang. NEVER collapse multiple spoken lines into one summary line, and NEVER invent dialogue that was not spoken.
-5. **Human, Trendy, Punchy Thai Hook Titles (`hook_options`):** Write hooks like a real top Thai gaming creator — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
-6. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve should apply a `120% punch-in zoom` (on funny faces or sudden reactions) or trigger a `whoosh/boom SFX`. Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
+4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
+5. **Human, Trendy, Punchy Thai Hook Titles (`hook_options`):** Write hooks like a real top Thai gaming creator — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
+6. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions). Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
 
 ### OUTPUT FORMAT (STRICT JSON ONLY):
 Return a valid JSON object matching this exact schema. Do not include markdown fences or conversational text outside the JSON.
@@ -43,9 +45,9 @@ Return a valid JSON object matching this exact schema. Do not include markdown f
         "end": 1462.80
       },
       "hook_options": [
-        "พาดหัวสั้น 1 บรรทัดแนวชวนสงสัย (ไม่เกิน 35 ตัวอักษร)",
-        "พาดหัวแนวปั่น/ตลก (ไม่เกิน 35 ตัวอักษร)",
-        "พาดหัวแนวโชว์สกิล/ตึงๆ (ไม่เกิน 35 ตัวอักษร)"
+        "พาดหัวสั้นแนวชวนสงสัย (ไม่เกิน 26 ตัวอักษร)",
+        "พาดหัวแนวปั่น/ตลก (ไม่เกิน 26 ตัวอักษร)",
+        "พาดหัวแนวโชว์สกิล/ตึงๆ (ไม่เกิน 26 ตัวอักษร)"
       ],
       "caption_and_hashtags": "แคปชันสั้นๆ พร้อมแฮชแท็กภาษาไทยและอังกฤษ 5-7 อัน",
       "edit_markers": [
@@ -61,6 +63,35 @@ Return a valid JSON object matching this exact schema. Do not include markdown f
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_THAI_TO_ASCII_RE = re.compile(r"(?<=[\u0E00-\u0E7F])(?=[A-Za-z0-9])")
+_ASCII_TO_THAI_RE = re.compile(r"(?<=[A-Za-z0-9])(?=[\u0E00-\u0E7F])")
+_MULTI_SPACE_RE = re.compile(r"\s+")
+
+_DEFAULT_CUSTOM_GLOSSARY = [
+    "Valorant",
+    "Steam",
+    "YouTube",
+    "Twitch",
+    "Discord",
+    "OBS",
+    "AI",
+    "ฟลอว์เลส (flawless)",
+    "สตรีม (stream)",
+    "คลัทช์ (clutch)",
+    "สไปค์ (spike)",
+    "อัลติ (ulti)",
+    "โลว์แล้ว (low)",
+    "คัฟเวอร์ (cover)",
+    "โบร (bro)",
+]
+_BANNED_HOOK_PREFIXES = ("เมื่อ",)
+_BANNED_HOOK_SUBSTRINGS = (
+    "จังหวะนี้คือที่สุด",
+    "มาดูกันว่า",
+    "ในคลิปนี้",
+    "ความลับของ",
+    "อย่าหาทำถ้าไม่รู้",
+)
 
 
 def load_system_prompt(config: dict[str, Any]) -> str:
@@ -121,10 +152,12 @@ class OllamaClient:
         self,
         system_prompt: str,
         user_content: str | list[dict[str, Any]],
+        temperature: float | None = None,
     ) -> dict[str, Any]:
         """Send a text or multimodal chat request to Ollama (native /api/chat with think=False)."""
         import requests  # type: ignore
 
+        effective_temp = self.temperature if temperature is None else float(temperature)
         native_url = f"{self.root_url}/api/chat"
         if isinstance(user_content, list):
             text_parts: list[str] = []
@@ -149,7 +182,7 @@ class OllamaClient:
             "stream": False,
             "think": False,
             "format": "json",
-            "options": {"num_ctx": self.context_length, "temperature": self.temperature},
+            "options": {"num_ctx": self.context_length, "temperature": effective_temp},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 native_user,
@@ -167,7 +200,7 @@ class OllamaClient:
         url = f"{self.base_url}/chat/completions"
         payload: dict[str, Any] = {
             "model": self.model,
-            "temperature": self.temperature,
+            "temperature": effective_temp,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -244,7 +277,7 @@ def _format_candidates_for_pass1(
         f"Analyze the following {len(candidates)} stream highlight candidates. "
         f"Select the top 3 to {max_pass1_clips} most viral moments, tighten start_time and end_time "
         "to remove dead air > 0.4s, fix Thai gaming slang typos in corrected_segments, "
-        "identify a 1.5-2.0s teaser_segment climax, draft 3 Thai hook_options (<= 35 chars each), "
+        "identify a 1.5-2.0s teaser_segment climax, draft 3 Thai hook_options (<= 26 chars each), "
         "and generate edit_markers. Return STRICT JSON ONLY matching the schema.\n\n"
         + "\n\n".join(blocks)
     )
@@ -440,28 +473,16 @@ def _normalize_clip(
     if whisper_in_clip:
         corrected_clean: list[dict[str, Any]] = []
         for wseg in whisper_in_clip:
-            ws, we = wseg["start"], wseg["end"]
-            w_dur = max(0.2, we - ws)
-            best_match = None
-            best_iou = 0.0
-            for lseg in llm_segments:
-                ls, le = lseg["start"], lseg["end"]
-                inter = max(0.0, min(we, le) - max(ws, ls))
-                if inter <= 0:
-                    continue
-                union = max(we, le) - min(ws, ls)
-                iou = inter / union if union > 0 else 0.0
-                # Reject coarse multi-line summary blocks from overwriting individual Whisper lines
-                l_dur = le - ls
-                if l_dur > max(6.0, w_dur * 2.5) and len(whisper_in_clip) > 1:
-                    continue
-                if iou > best_iou:
-                    best_iou = iou
-                    best_match = lseg
-            if best_match is not None and best_iou >= 0.45:
-                corrected_clean.append({"start": ws, "end": we, "text": best_match["text"]})
-            else:
-                corrected_clean.append(wseg)
+            matched = _match_segment_by_iou(
+                wseg["start"], wseg["end"], llm_segments, len(whisper_in_clip)
+            )
+            corrected_clean.append(
+                {
+                    "start": wseg["start"],
+                    "end": wseg["end"],
+                    "text": matched["text"] if matched is not None else wseg["text"],
+                }
+            )
     else:
         corrected_clean = llm_segments
     corrected_clean.sort(key=lambda s: s["start"])
@@ -510,75 +531,573 @@ def filter_verified_clips(
     return final
 
 
-def _polish_clip_lines_with_llm(
-    llm: OllamaClient,
+def _match_segment_by_iou(
+    ws: float,
+    we: float,
+    candidates: list[dict[str, Any]],
+    total_anchor_lines: int,
+    min_iou: float = 0.45,
+) -> dict[str, Any] | None:
+    """Return the best overlapping candidate segment by IoU while rejecting coarse summary blocks."""
+    w_dur = max(0.2, we - ws)
+    best_match: dict[str, Any] | None = None
+    best_iou = 0.0
+    for cand in candidates:
+        ls = float(cand["start"])
+        le = float(cand["end"])
+        inter = max(0.0, min(we, le) - max(ws, ls))
+        if inter <= 0:
+            continue
+        union = max(we, le) - min(ws, ls)
+        iou = inter / union if union > 0 else 0.0
+        if (le - ls) > max(6.0, w_dur * 2.5) and total_anchor_lines > 1:
+            continue
+        if iou > best_iou:
+            best_iou = iou
+            best_match = cand
+    return best_match if best_match is not None and best_iou >= min_iou else None
+
+
+def _normalize_subtitle_text(text: str) -> str:
+    """Normalize Thai Unicode to NFC and enforce clean spacing between Thai and ASCII tokens."""
+    cleaned = unicodedata.normalize("NFC", str(text)).strip()
+    if not cleaned:
+        return ""
+    cleaned = _THAI_TO_ASCII_RE.sub(" ", cleaned)
+    cleaned = _ASCII_TO_THAI_RE.sub(" ", cleaned)
+    return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+
+
+def _is_combining_only(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    return all(unicodedata.category(ch) in {"Mn", "Mc", "Cf"} for ch in stripped)
+
+
+def _is_hallucinated_expansion(raw_text: str, candidate_text: str, max_ratio: float) -> bool:
+    """Reject empty/combining-only outputs or severe LLM length hallucinations."""
+    if _is_combining_only(candidate_text):
+        return True
+    raw_len = len(raw_text.strip())
+    if raw_len >= 6 and len(candidate_text.strip()) > (raw_len * max_ratio + 12.0):
+        return True
+    return False
+
+
+def _extract_segment_confidence(seg: dict[str, Any], low_thresh: float) -> dict[str, Any]:
+    """Compute segment confidence metrics from Step 1 metadata or word probabilities."""
+    words = seg.get("words") or []
+    probs: list[float] = []
+    low_words: list[str] = []
+    for w in words:
+        if not isinstance(w, dict):
+            continue
+        try:
+            p = float(w.get("probability", 1.0))
+        except (TypeError, ValueError):
+            p = 1.0
+        probs.append(p)
+        word_str = str(w.get("word", "")).strip()
+        if p < low_thresh and word_str and len(low_words) < 6:
+            low_words.append(word_str)
+
+    if seg.get("avg_prob") is not None:
+        avg_prob = float(seg["avg_prob"])
+    elif probs:
+        avg_prob = sum(probs) / len(probs)
+    else:
+        avg_prob = 1.0
+
+    if seg.get("min_prob") is not None:
+        min_prob = float(seg["min_prob"])
+    elif probs:
+        min_prob = min(probs)
+    else:
+        min_prob = avg_prob
+
+    is_low = bool(seg.get("low_confidence")) or (min_prob < low_thresh) or (avg_prob < low_thresh + 0.08)
+    return {
+        "avg_prob": round(clamp(avg_prob, 0.0, 1.0), 3),
+        "min_prob": round(clamp(min_prob, 0.0, 1.0), 3),
+        "low_conf": is_low,
+        "low_words": low_words,
+        "detected_language": str(seg.get("detected_language") or "").strip(),
+    }
+
+
+def _build_clip_anchor_segments(
     clip: dict[str, Any],
-    segments: list[dict[str, Any]],
-    logger: logging.Logger | None = None,
-) -> None:
-    """Dedicated lightweight Pass 3: repair misheard Thai/English lines and polish hook titles."""
+    transcript_segments: list[dict[str, Any]],
+    low_thresh: float,
+) -> list[dict[str, Any]]:
+    """Build strict 1-to-1 anchored lines inside [start_time, end_time] preserving exact timestamps."""
     c_start = float(clip["start_time"])
     c_end = float(clip["end_time"])
-    clip_segs = [
-        {
-            "id": idx,
-            "start": round(max(c_start, float(s["start"])), 3),
-            "end": round(min(c_end, float(s["end"])), 3),
-            "text": str(s["text"]).strip(),
-        }
-        for idx, s in enumerate(segments)
-        if s["end"] > c_start and s["start"] < c_end and str(s.get("text", "")).strip()
+    existing_corrected = [
+        s for s in (clip.get("corrected_segments") or [])
+        if isinstance(s, dict) and str(s.get("text", "")).strip()
     ]
-    if not clip_segs:
-        return
 
-    lines_text = "\n".join(
-        f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}): {s['text']}" for s in clip_segs
+    anchored: list[dict[str, Any]] = []
+    for s in transcript_segments:
+        if not isinstance(s, dict):
+            continue
+        raw_text = str(s.get("text", "")).strip()
+        if not raw_text:
+            continue
+        s_start = float(s.get("start", 0.0))
+        s_end = float(s.get("end", 0.0))
+        if s_end <= c_start or s_start >= c_end:
+            continue
+
+        clamped_start = round(max(c_start, s_start), 3)
+        clamped_end = round(min(c_end, s_end), 3)
+        if clamped_end <= clamped_start:
+            continue
+
+        conf = _extract_segment_confidence(s, low_thresh)
+        anchored.append(
+            {
+                "id": len(anchored),
+                "start": clamped_start,
+                "end": clamped_end,
+                "raw_text": raw_text,
+                "pass2_text": "",
+                **conf,
+            }
+        )
+
+    if anchored and existing_corrected:
+        for seg in anchored:
+            matched = _match_segment_by_iou(
+                seg["start"], seg["end"], existing_corrected, len(anchored)
+            )
+            if matched is not None:
+                p2_text = _normalize_subtitle_text(str(matched["text"]))
+                if p2_text and p2_text != _normalize_subtitle_text(seg["raw_text"]):
+                    seg["pass2_text"] = p2_text
+    elif not anchored and existing_corrected:
+        for s in existing_corrected:
+            clamped_start = round(max(c_start, float(s.get("start", c_start))), 3)
+            clamped_end = round(min(c_end, float(s.get("end", c_end))), 3)
+            if clamped_end <= clamped_start:
+                continue
+            anchored.append(
+                {
+                    "id": len(anchored),
+                    "start": clamped_start,
+                    "end": clamped_end,
+                    "raw_text": str(s["text"]).strip(),
+                    "pass2_text": "",
+                    "avg_prob": 1.0,
+                    "min_prob": 1.0,
+                    "low_conf": False,
+                    "low_words": [],
+                    "detected_language": "",
+                }
+            )
+    return anchored
+
+
+def _call_chat_json(
+    llm: OllamaClient,
+    system_prompt: str,
+    user_content: str | list[dict[str, Any]],
+    temperature: float | None = None,
+) -> dict[str, Any]:
+    """Invoke llm.chat_json, falling back cleanly if a test double omits `temperature`."""
+    if temperature is not None:
+        try:
+            sig = inspect.signature(llm.chat_json)
+            if "temperature" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return llm.chat_json(
+                    system_prompt=system_prompt,
+                    user_content=user_content,
+                    temperature=temperature,
+                )
+        except (TypeError, ValueError):
+            pass
+    return llm.chat_json(system_prompt=system_prompt, user_content=user_content)
+
+
+def _format_glossary_hint(verify_cfg: dict[str, Any]) -> str:
+    terms = verify_cfg.get("custom_glossary")
+    if isinstance(terms, list) and terms:
+        clean_terms = [str(t).strip() for t in terms if str(t).strip()]
+    else:
+        clean_terms = list(_DEFAULT_CUSTOM_GLOSSARY)
+    return ", ".join(clean_terms[:25])
+
+
+def _select_pass3_keyframes(clip: dict[str, Any], verify_cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    if not bool(verify_cfg.get("include_keyframes", False)):
+        return []
+    max_kf = max(0, int(verify_cfg.get("max_keyframes", 2)))
+    if max_kf == 0:
+        return []
+    existing = [
+        kf for kf in (clip.get("keyframes") or [])
+        if isinstance(kf, dict) and kf.get("path") and Path(str(kf["path"])).exists()
+    ]
+    if len(existing) <= max_kf:
+        return existing
+    if max_kf == 1:
+        return [existing[len(existing) // 2]]
+    step = (len(existing) - 1) / float(max_kf - 1)
+    return [existing[round(i * step)] for i in range(max_kf)]
+
+
+def _parse_line_map(resp: dict[str, Any], keys: tuple[str, ...]) -> dict[int, str]:
+    """Extract {id: cleaned_text} from the first populated list under `keys`."""
+    items: list[Any] = []
+    for key in keys:
+        val = resp.get(key)
+        if isinstance(val, list) and val:
+            items = val
+            break
+    line_map: dict[int, str] = {}
+    for item in items:
+        if not isinstance(item, dict) or "id" not in item:
+            continue
+        text = str(item.get("text", "")).strip()
+        if not text:
+            continue
+        try:
+            line_map[int(item["id"])] = text
+        except (TypeError, ValueError):
+            continue
+    return line_map
+
+
+def _sanitize_hook_options(
+    candidates: list[str],
+    fallback_hooks: list[str],
+    max_chars: int = 26,
+) -> list[str]:
+    """Keep up to 3 concise, human-sounding Thai hooks and reject robotic AI clichés."""
+    def _is_valid_hook(text: str) -> bool:
+        if not text:
+            return False
+        if any(text.startswith(p) for p in _BANNED_HOOK_PREFIXES):
+            return False
+        if any(sub in text for sub in _BANNED_HOOK_SUBSTRINGS):
+            return False
+        return True
+
+    seen: set[str] = set()
+    clean: list[str] = []
+    for raw in list(candidates) + list(fallback_hooks):
+        h = _normalize_subtitle_text(str(raw))
+        if not h or h in seen or not _is_valid_hook(h):
+            continue
+        if len(h) <= max_chars:
+            seen.add(h)
+            clean.append(h)
+        if len(clean) >= 3:
+            return clean
+
+    # If all hooks exceeded max_chars, keep best non-cliché hooks trimmed cleanly
+    if not clean:
+        for raw in list(candidates) + list(fallback_hooks):
+            h = _normalize_subtitle_text(str(raw))
+            if h and h not in seen and _is_valid_hook(h):
+                seen.add(h)
+                clean.append(h[:max_chars].rstrip())
+            if len(clean) >= 3:
+                break
+    return clean or [_normalize_subtitle_text(str(h)) for h in fallback_hooks[:3] if str(h).strip()]
+
+
+def _build_pass3a_messages(
+    clip: dict[str, Any],
+    anchor_segs: list[dict[str, Any]],
+    verify_cfg: dict[str, Any],
+) -> tuple[str, str | list[dict[str, Any]]]:
+    """Build Pass 3a prompt: Thai+English contextual & phonetic Whisper hallucination repair."""
+    max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
+    glossary_hint = _format_glossary_hint(verify_cfg)
+
+    line_rows: list[str] = []
+    for s in anchor_segs:
+        tags = [f"conf={s['avg_prob']:.2f}"]
+        if s["detected_language"]:
+            tags.append(f"lang={s['detected_language']}")
+        if s["low_conf"]:
+            lw = f"[{','.join(s['low_words'])}]" if s["low_words"] else ""
+            tags.append(f"LOW_CONF{lw}")
+        row = f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) raw={json.dumps(s['raw_text'], ensure_ascii=False)}"
+        if s["pass2_text"]:
+            row += f" | pass2_draft={json.dumps(s['pass2_text'], ensure_ascii=False)}"
+        line_rows.append(row)
+
+    marker_notes = ", ".join(
+        f"{m.get('type', '')}:{m.get('note', '')}"
+        for m in (clip.get("edit_markers") or [])
+        if isinstance(m, dict) and m.get("note")
     )
     sys_msg = (
-        "You are a Thai gaming livestream subtitle proofreader and viral TikTok hook copywriter. "
-        "Return STRICT JSON ONLY: "
-        '{"repairs": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
+        "You are a Thai+English gaming & variety livestream subtitle repair specialist (Pass 3a).\n"
+        "Your job is to reconstruct the exact spoken words from Whisper ASR transcripts without changing meaning.\n"
+        "RULES:\n"
+        "1. Repair Whisper phonetic hallucinations (especially LOW_CONF lines/tokens), broken leading/trailing Thai fragments "
+        "(e.g. 'งโหด'->'โหด', 'BRO ค'->'โบร'), and gaming slang ('ฟ้าวล้าค์'->'ฟลอว์เลส', 'STEEM'->'สตรีม', 'โอนไลฟ์'->'ออนไลฟ์', 'บรู'->'โบร').\n"
+        "2. Preserve natural Thai spoken particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, เนี่ย, ดิ, ป่ะ, ว่ะ, เว้ย, โคตร, จัด).\n"
+        "3. Keep English words/sentences in English with accurate spelling & casing (NEVER translate English lines into Thai).\n"
+        "4. Keep strict 1-to-1 line count: NEVER drop, merge, split, or move dialogue across numbered IDs. Return one entry per ID.\n"
+        f"5. Rewrite `hook_options` (3 punchy Thai gamer hooks, <= {max_hook_chars} chars each; NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI clichés).\n"
+        'Return STRICT JSON ONLY: {"repairs": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
     )
-    user_msg = (
-        "Fix ONLY obvious Thai/English speech-to-text errors in each numbered line below "
-        "(e.g. 'บรู'->'โบร', 'ไอ้เก่ย'/'ไอ้เกี้ย' contextually, 'สกรน้ำ'->'สตรีม/สกรีม', English slang). "
-        "Do NOT translate English lines into Thai and do NOT merge/delete lines. Return one entry per id.\n"
-        "Also rewrite `hook_options` (3 options, max 24 chars each) to sound like a natural Thai gamer "
-        "(casual, funny, high-impact — NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI-sounding phrases).\n\n"
-        f"Current hooks: {json.dumps(clip.get('hook_options', []), ensure_ascii=False)}\n"
-        f"Lines:\n{lines_text}"
+    user_text = (
+        f"Clip: {clip.get('clip_id', 'clip')} | Category: {clip.get('category', '')}\n"
+        f"Topic/Caption: {clip.get('caption_and_hashtags', '')}\n"
+        f"Visual/Marker Cues: {marker_notes or 'none'}\n"
+        f"Glossary Hints: {glossary_hint}\n"
+        f"Current Hooks: {json.dumps(clip.get('hook_options', []), ensure_ascii=False)}\n\n"
+        "Numbered Dialogue Lines (read full clip flow as context, repair each line 1-to-1):\n"
+        + "\n".join(line_rows)
     )
 
-    try:
-        resp = llm.chat_json(system_prompt=sys_msg, user_content=user_msg)
-    except Exception as exc:
-        if logger:
-            logger.warning("Transcript polish failed for %s (%s); keeping raw segments.", clip["clip_id"], exc)
+    keyframes = _select_pass3_keyframes(clip, verify_cfg)
+    if not keyframes:
+        return sys_msg, user_text
+
+    parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for kf in keyframes:
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": _encode_image_data_uri(Path(kf["path"]))},
+            }
+        )
+    return sys_msg, parts
+
+
+def _build_pass3b_messages(
+    clip: dict[str, Any],
+    anchor_segs: list[dict[str, Any]],
+    pass3a_texts: dict[int, str],
+    pass3a_hooks: list[str],
+    verify_cfg: dict[str, Any],
+) -> tuple[str, str]:
+    """Build Pass 3b prompt: strict Thai orthography/particles, English spelling, and Whisper-fidelity audit."""
+    high_thresh = float(verify_cfg.get("high_confidence_threshold", 0.85))
+    max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
+    glossary_hint = _format_glossary_hint(verify_cfg)
+
+    rows: list[str] = []
+    for s in anchor_segs:
+        cand = pass3a_texts.get(s["id"], s["raw_text"])
+        conf_tag = "HIGH_CONF" if (s["avg_prob"] >= high_thresh and not s["low_conf"]) else (
+            "LOW_CONF" if s["low_conf"] else "MED_CONF"
+        )
+        rows.append(
+            f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, conf={s['avg_prob']:.2f} {conf_tag}) "
+            f"raw={json.dumps(s['raw_text'], ensure_ascii=False)} | "
+            f"draft={json.dumps(cand, ensure_ascii=False)}"
+        )
+
+    sys_msg = (
+        "You are a strict Thai+English subtitle proofreader & Whisper-fidelity auditor (Pass 3b).\n"
+        "Audit every `draft` line against `raw` Whisper speech and surrounding clip dialogue:\n"
+        "1. Thai Spelling & Spoken Particles: fix Thai spelling/tone marks/vowels and ensure natural spoken particles "
+        "(นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) without turning casual speech into stiff textbook Thai.\n"
+        "2. English & Mixed Spacing: verify English words/gaming terms (Steam, YouTube, Valorant, bro, clutch, flawless, GG) "
+        "are spelled & capitalized cleanly with clean spacing between Thai and English words. Never translate English to Thai.\n"
+        "3. Anti-Hallucination Check: for HIGH_CONF lines, keep faithful to `raw` unless fixing an obvious typo/casing/particle. "
+        "If `draft` invented words unsupported by `raw` phonetics or leaked text from an adjacent ID, revert/correct it.\n"
+        "4. Keep exact 1-to-1 IDs: never drop, merge, or reorder IDs.\n"
+        f"5. Audit `hook_options` (3 hooks, <= {max_hook_chars} chars each, zero AI clichés like 'เมื่อ...' or 'จังหวะนี้คือที่สุด').\n"
+        'Return STRICT JSON ONLY: {"verified_lines": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
+    )
+    user_text = (
+        f"Clip: {clip.get('clip_id', 'clip')} | Category: {clip.get('category', '')}\n"
+        f"Topic/Caption: {clip.get('caption_and_hashtags', '')}\n"
+        f"Glossary: {glossary_hint}\n"
+        f"Draft Hooks: {json.dumps(pass3a_hooks, ensure_ascii=False)}\n\n"
+        "Lines to audit:\n" + "\n".join(rows)
+    )
+    return sys_msg, user_text
+
+
+def _verify_single_clip_subtitles(
+    llm: OllamaClient,
+    clip: dict[str, Any],
+    transcript_segments: list[dict[str, Any]],
+    verify_cfg: dict[str, Any],
+    logger: logging.Logger | None = None,
+) -> None:
+    """Run Pass 3a + Pass 3b subtitle verification on a single clip with strict timestamp/line lock."""
+    low_thresh = float(verify_cfg.get("low_confidence_threshold", 0.60))
+    max_ratio = float(verify_cfg.get("max_length_expansion_ratio", 2.5))
+    max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
+    two_step = bool(verify_cfg.get("two_step", True))
+    temp_3a = float(verify_cfg.get("pass3a_temperature", 0.15))
+    temp_3b = float(verify_cfg.get("pass3b_temperature", 0.05))
+
+    anchor_segs = _build_clip_anchor_segments(clip, transcript_segments, low_thresh=low_thresh)
+    if not anchor_segs:
         return
 
-    repair_map = {}
-    for item in resp.get("repairs") or []:
-        if isinstance(item, dict) and "id" in item and str(item.get("text", "")).strip():
-            try:
-                repair_map[int(item["id"])] = str(item["text"]).strip()
-            except (TypeError, ValueError):
-                pass
+    passes_run: list[str] = []
+    pass3a_map: dict[int, str] = {}
+    working_hooks = list(clip.get("hook_options") or [])
 
-    polished: list[dict[str, Any]] = []
-    for s in clip_segs:
-        polished.append(
+    # Pass 3a: Contextual & phonetic repair
+    try:
+        sys_3a, usr_3a = _build_pass3a_messages(clip, anchor_segs, verify_cfg)
+        resp_3a = _call_chat_json(llm, sys_3a, usr_3a, temperature=temp_3a)
+        passes_run.append("3a")
+        pass3a_map = _parse_line_map(resp_3a, ("repairs", "verified_lines", "lines"))
+        hooks_3a = [str(h).strip() for h in (resp_3a.get("hook_options") or []) if str(h).strip()]
+        if hooks_3a:
+            working_hooks = hooks_3a
+    except Exception as exc:
+        if logger:
+            logger.warning("Pass 3a failed for %s (%s); keeping prior lines.", clip.get("clip_id"), exc)
+
+    # Validate Pass 3a candidates against raw text before feeding Pass 3b
+    stage_a_texts: dict[int, str] = {}
+    for s in anchor_segs:
+        baseline = s["pass2_text"] or s["raw_text"]
+        cand = _normalize_subtitle_text(pass3a_map.get(s["id"], baseline))
+        if not cand or _is_hallucinated_expansion(s["raw_text"], cand, max_ratio):
+            cand = _normalize_subtitle_text(baseline) or s["raw_text"]
+        stage_a_texts[s["id"]] = cand
+
+    # Pass 3b: Strict Thai+English orthography, particle & Whisper-fidelity audit
+    pass3b_map: dict[int, str] = {}
+    if two_step and passes_run:
+        try:
+            sys_3b, usr_3b = _build_pass3b_messages(
+                clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg
+            )
+            resp_3b = _call_chat_json(llm, sys_3b, usr_3b, temperature=temp_3b)
+            passes_run.append("3b")
+            pass3b_map = _parse_line_map(resp_3b, ("verified_lines", "repairs", "lines"))
+            hooks_3b = [str(h).strip() for h in (resp_3b.get("hook_options") or []) if str(h).strip()]
+            if hooks_3b:
+                working_hooks = hooks_3b
+        except Exception as exc:
+            if logger:
+                logger.warning("Pass 3b failed for %s (%s); keeping Pass 3a output.", clip.get("clip_id"), exc)
+
+    final_segments: list[dict[str, Any]] = []
+    lines_modified = 0
+    for s in anchor_segs:
+        stage_a = stage_a_texts[s["id"]]
+        raw_norm = _normalize_subtitle_text(s["raw_text"]) or s["raw_text"]
+        chosen = stage_a
+        if s["id"] in pass3b_map:
+            cand_b = _normalize_subtitle_text(pass3b_map[s["id"]])
+            if cand_b and not _is_hallucinated_expansion(s["raw_text"], cand_b, max_ratio):
+                chosen = cand_b
+        if chosen != raw_norm:
+            lines_modified += 1
+        final_segments.append(
             {
                 "start": s["start"],
                 "end": s["end"],
-                "text": repair_map.get(s["id"], s["text"]),
+                "text": chosen,
             }
         )
-    clip["corrected_segments"] = polished
 
-    new_hooks = [str(h).strip() for h in (resp.get("hook_options") or []) if str(h).strip()]
-    if new_hooks:
-        clip["hook_options"] = new_hooks[:3]
+    clip["corrected_segments"] = final_segments
+    clip["hook_options"] = _sanitize_hook_options(
+        working_hooks,
+        fallback_hooks=list(clip.get("hook_options") or []),
+        max_chars=max_hook_chars,
+    )
+    clip["subtitle_verification"] = {
+        "enabled": True,
+        "two_step": two_step,
+        "passes_run": passes_run,
+        "lines_total": len(final_segments),
+        "lines_modified": lines_modified,
+    }
+
+
+def _persist_verified_step2_output(
+    run_dir: Path | None,
+    clips: list[dict[str, Any]],
+    logger: logging.Logger | None = None,
+) -> None:
+    """Update step2_output.json on disk when run_dir is provided and the file already exists."""
+    if run_dir is None:
+        return
+    step2_json = run_dir / "step2_output.json"
+    if not step2_json.exists():
+        return
+    try:
+        payload = json.loads(step2_json.read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            payload["selected_clips"] = clips
+            step2_json.write_text(
+                json.dumps(payload, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            if logger:
+                logger.info("Updated %s with verified subtitles.", step2_json)
+    except Exception as exc:
+        if logger:
+            logger.warning("Could not persist verified subtitles to %s: %s", step2_json, exc)
+
+
+def verify_and_proofread_subtitles(
+    config: dict[str, Any],
+    clips: list[dict[str, Any]],
+    transcript_segments: list[dict[str, Any]],
+    client: OllamaClient | None = None,
+    run_dir: Path | None = None,
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
+    """Run dedicated two-step Pass 3a+3b Thai/English subtitle verification & proofreading."""
+    if not clips:
+        return clips
+
+    ollama_cfg = config.get("ollama", {})
+    verify_cfg = ollama_cfg.get("subtitle_verification") or {}
+    if not bool(verify_cfg.get("enabled", True)):
+        for clip in clips:
+            clip["subtitle_verification"] = {
+                "enabled": False,
+                "two_step": bool(verify_cfg.get("two_step", True)),
+                "passes_run": [],
+                "lines_total": len(clip.get("corrected_segments") or []),
+                "lines_modified": 0,
+            }
+        _persist_verified_step2_output(run_dir, clips, logger=logger)
+        return clips
+
+    if not transcript_segments and not any(c.get("corrected_segments") for c in clips):
+        return clips
+
+    llm = client or OllamaClient(
+        base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
+        model=str(ollama_cfg.get("model", "gemma4:12b")),
+        context_length=int(ollama_cfg.get("context_length", 32768)),
+        temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
+        timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
+        logger=logger,
+    )
+    try:
+        for clip in clips:
+            _verify_single_clip_subtitles(
+                llm=llm,
+                clip=clip,
+                transcript_segments=transcript_segments,
+                verify_cfg=verify_cfg,
+                logger=logger,
+            )
+    finally:
+        if bool(ollama_cfg.get("unload_after_use", True)):
+            llm.unload_model()
+        release_cuda_memory(logger=logger)
+
+    _persist_verified_step2_output(run_dir, clips, logger=logger)
+    return clips
 
 
 def refine_curated_clips_transcripts(
@@ -586,29 +1105,18 @@ def refine_curated_clips_transcripts(
     clips: list[dict[str, Any]],
     refined_segments: list[dict[str, Any]],
     client: OllamaClient | None = None,
+    run_dir: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> list[dict[str, Any]]:
-    """Run focused Pass 3 line-by-line Thai/English repair on precision-transcribed clip segments."""
-    if not clips or not refined_segments:
-        return clips
-
-    ollama_cfg = config.get("ollama", {})
-    llm = client or OllamaClient(
-        base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
-        model=str(ollama_cfg.get("model", "gemma4:12b")),
-        context_length=int(ollama_cfg.get("context_length", 32768)),
-        temperature=0.15,
-        timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
+    """Backward-compatible entrypoint delegating to two-step `verify_and_proofread_subtitles`."""
+    return verify_and_proofread_subtitles(
+        config=config,
+        clips=clips,
+        transcript_segments=refined_segments,
+        client=client,
+        run_dir=run_dir,
         logger=logger,
     )
-    try:
-        for clip in clips:
-            _polish_clip_lines_with_llm(llm, clip, refined_segments, logger=logger)
-    finally:
-        if bool(ollama_cfg.get("unload_after_use", True)):
-            llm.unload_model()
-        release_cuda_memory(logger=logger)
-    return clips
 
 
 def run_step2(
@@ -750,7 +1258,14 @@ def main() -> None:
     logger = setup_logger("step2_llm_curator", cfg["resolved_paths"].get("log_dir"))
     run_dir = Path(args.run_dir)
     step1_data = json.loads((run_dir / "step1_output.json").read_text(encoding="utf-8"))
-    run_step2(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
+    step2_out = run_step2(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
+    verify_and_proofread_subtitles(
+        config=cfg,
+        clips=step2_out.get("selected_clips") or [],
+        transcript_segments=step1_data.get("transcript_segments") or [],
+        run_dir=run_dir,
+        logger=logger,
+    )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import unicodedata
 import uuid
 import xml.etree.ElementTree as ET
@@ -157,7 +158,7 @@ def _merge_thai_combining_tokens(tokens: list[dict[str, Any]]) -> list[dict[str,
     return merged
 
 
-def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.14) -> list[dict[str, Any]]:
+def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.16) -> list[dict[str, Any]]:
     """Group micro-duration Thai syllable tokens so word highlights stay smooth and readable."""
     if not tokens:
         return []
@@ -170,6 +171,42 @@ def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.14) -
         else:
             coalesced.append(dict(tok))
     return coalesced
+
+
+def _normalize_mixed_thai_english(text: str) -> str:
+    """Normalize Unicode to NFC and ensure clean spacing at Thai <-> English word boundaries."""
+    cleaned = unicodedata.normalize("NFC", text or "").strip()
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"([\u0E01-\u0E5B])([A-Za-z])", r"\1 \2", cleaned)
+    cleaned = re.sub(r"([A-Za-z])([\u0E01-\u0E5B])", r"\1 \2", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _visual_char_len(text: str) -> float:
+    """Measure approximate display width, ignoring zero-width Thai combining marks."""
+    width = 0.0
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in {"Mn", "Mc", "Cf"}:
+            continue
+        if ch.isspace() or ch in ",.;:!?'-/|()[]":
+            width += 0.55
+        elif cat == "So" or ord(ch) >= 0x1F300:
+            width += 1.45
+        else:
+            width += 1.0
+    return width
+
+
+def _is_noise_thai_char(text: str) -> bool:
+    """Detect stray single-character Thai breath/vowel artifacts from Whisper."""
+    stripped = text.strip()
+    if not stripped or stripped.isascii():
+        return False
+    if len(stripped) == 1 and stripped not in {"ก็", "ณ"}:
+        return True
+    return all(unicodedata.category(ch) in {"Mn", "Mc"} for ch in stripped)
 
 
 def _build_timeline_subtitles(
@@ -218,8 +255,8 @@ def _build_timeline_subtitles(
             if float(seg["end"]) > ts_src_s + 0.15 and float(seg["start"]) < ts_src_e - 0.15 and str(seg.get("text", "")).strip()
         ]
         if overlapping_cues:
-            teaser_line = " ".join(overlapping_cues).strip()
-            if len(teaser_line) <= 32 and len(teaser_line) >= 3:
+            teaser_line = _normalize_mixed_thai_english(" ".join(overlapping_cues))
+            if 3 <= _visual_char_len(teaser_line) <= 30:
                 phrases.append(
                     {
                         "start": 0.0,
@@ -232,17 +269,35 @@ def _build_timeline_subtitles(
     main_words = [w for w in mapped_words if not w.get("is_teaser")]
     corrected_segs = clip.get("corrected_segments") or []
 
+    def _emit_phrase(bucket: list[dict[str, Any]]) -> None:
+        if not bucket:
+            return
+        # Ensure strict monotonic non-overlapping token timestamps inside the phrase
+        fixed_words: list[dict[str, Any]] = []
+        for item in bucket:
+            w = dict(item)
+            if fixed_words and w["start"] < fixed_words[-1]["end"]:
+                w["start"] = fixed_words[-1]["end"]
+            if w["end"] <= w["start"] + 0.04:
+                w["end"] = w["start"] + 0.08
+            fixed_words.append(w)
+        phrases.append(
+            {
+                "start": round(fixed_words[0]["start"], 3),
+                "end": round(fixed_words[-1]["end"], 3),
+                "text": " ".join(x["text"] for x in fixed_words),
+                "words": fixed_words,
+            }
+        )
+
     if corrected_segs:
         for cseg in corrected_segs:
             c_start = _map_source_to_timeline(float(cseg["start"]), timeline_segments)
             c_end = _map_source_to_timeline(float(cseg["end"]), timeline_segments)
             if c_end <= c_start + 0.08:
                 continue
-            c_text = str(cseg["text"]).strip()
-            if not c_text:
-                continue
-            # Filter isolated 1-char Whisper breath artifacts (e.g. stray "ะ" or punctuation)
-            if len(c_text) <= 1 and not c_text.isascii():
+            c_text = _normalize_mixed_thai_english(str(cseg["text"]))
+            if not c_text or _is_noise_thai_char(c_text):
                 continue
 
             overlapping_words = [
@@ -268,69 +323,52 @@ def _build_timeline_subtitles(
             elif len(tokens) == 1:
                 aligned = [{"start": c_start, "end": c_end, "text": tokens[0]}]
             else:
-                # Distribute timings proportionally across character lengths within [c_start, c_end]
-                total_chars = max(1, sum(len(t) for t in tokens))
+                # Distribute timings proportionally across visual character widths within [c_start, c_end]
+                weights = [max(0.8, _visual_char_len(t)) for t in tokens]
+                total_w = max(1.0, sum(weights))
                 span = c_end - c_start
                 cursor = c_start
                 aligned = []
-                for tok in tokens:
-                    dur = span * (len(tok) / total_chars)
+                for tok, wt in zip(tokens, weights):
+                    dur = span * (wt / total_w)
                     aligned.append({"start": cursor, "end": cursor + dur, "text": tok})
                     cursor += dur
 
             aligned = _coalesce_short_words(_merge_thai_combining_tokens(aligned))
-            # Chunk long lines into short readable 9:16 subtitle bursts (<= 24 chars per cue)
+            # Chunk into clean 1-2 line 9:16 subtitle bursts (<= 28 visual chars, <= 5 tokens)
             bucket: list[dict[str, Any]] = []
-            bucket_chars = 0
+            bucket_vis = 0.0
             for item in aligned:
-                if bucket and (bucket_chars + len(item["text"]) > 24 or len(bucket) >= 4):
-                    phrases.append(
-                        {
-                            "start": round(bucket[0]["start"], 3),
-                            "end": round(bucket[-1]["end"], 3),
-                            "text": " ".join(x["text"] for x in bucket),
-                            "words": bucket,
-                        }
-                    )
+                item_vis = _visual_char_len(item["text"])
+                if bucket and (bucket_vis + item_vis > 28.0 or len(bucket) >= 5):
+                    _emit_phrase(bucket)
                     bucket = []
-                    bucket_chars = 0
+                    bucket_vis = 0.0
                 bucket.append(item)
-                bucket_chars += len(item["text"]) + 1
-            if bucket:
-                phrases.append(
-                    {
-                        "start": round(bucket[0]["start"], 3),
-                        "end": round(bucket[-1]["end"], 3),
-                        "text": " ".join(x["text"] for x in bucket),
-                        "words": bucket,
-                    }
-                )
+                bucket_vis += item_vis + 0.6
+            _emit_phrase(bucket)
     elif main_words:
         bucket = []
-        bucket_chars = 0
+        bucket_vis = 0.0
         for item in main_words:
-            if bucket and (bucket_chars + len(item["text"]) > 26 or len(bucket) >= 5):
-                phrases.append(
-                    {
-                        "start": round(bucket[0]["start"], 3),
-                        "end": round(bucket[-1]["end"], 3),
-                        "text": " ".join(x["text"] for x in bucket),
-                        "words": bucket,
-                    }
-                )
+            item_vis = _visual_char_len(item["text"])
+            if bucket and (bucket_vis + item_vis > 28.0 or len(bucket) >= 5):
+                _emit_phrase(bucket)
                 bucket = []
-                bucket_chars = 0
+                bucket_vis = 0.0
             bucket.append(item)
-            bucket_chars += len(item["text"]) + 1
-        if bucket:
-            phrases.append(
-                {
-                    "start": round(bucket[0]["start"], 3),
-                    "end": round(bucket[-1]["end"], 3),
-                    "text": " ".join(x["text"] for x in bucket),
-                    "words": bucket,
-                }
-            )
+            bucket_vis += item_vis + 0.6
+        _emit_phrase(bucket)
+
+    # Bridge tiny inter-phrase gaps (<= 0.12s) and prevent overlap so captions never flicker
+    for idx in range(len(phrases) - 1):
+        curr = phrases[idx]
+        nxt = phrases[idx + 1]
+        gap = nxt["start"] - curr["end"]
+        if gap < 0 or 0 < gap <= 0.12:
+            curr["end"] = nxt["start"]
+            if curr["words"]:
+                curr["words"][-1]["end"] = nxt["start"]
 
     return phrases
 
@@ -468,6 +506,74 @@ def generate_srt_content(subtitles: list[dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
+def _format_ass_cs(cs_total: int) -> str:
+    cs_total = max(0, cs_total)
+    h, rem = divmod(cs_total, 360_000)
+    m, rem = divmod(rem, 6000)
+    s, cs = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def _choose_line_break_index(words: list[dict[str, Any]], max_single_line_vis: float = 20.0) -> int | None:
+    """Return token split index for a balanced 2-line ASS wrap, or None to stay 1 line."""
+    if len(words) < 2:
+        return None
+    total_vis = sum(_visual_char_len(str(w["text"])) for w in words) + 0.55 * (len(words) - 1)
+    if total_vis <= max_single_line_vis:
+        return None
+
+    best_idx = None
+    best_diff = float("inf")
+    prefix = 0.0
+    for i in range(len(words) - 1):
+        prefix += _visual_char_len(str(words[i]["text"])) + (0.55 if i > 0 else 0.0)
+        suffix = total_vis - prefix - 0.55
+        diff = abs(prefix - suffix)
+        if diff < best_diff:
+            best_diff = diff
+            best_idx = i + 1
+    return best_idx
+
+
+def _wrap_single_cue_text(text: str, max_single_line_vis: float = 20.0) -> str:
+    """Insert a balanced ASS \\N line break into a single-event phrase when wider than 1 line."""
+    tokens = text.split()
+    if len(tokens) < 2 or _visual_char_len(text) <= max_single_line_vis:
+        return _escape_ass_text(text)
+    word_objs = [{"text": t} for t in tokens]
+    break_idx = _choose_line_break_index(word_objs, max_single_line_vis=max_single_line_vis)
+    if break_idx is None:
+        return _escape_ass_text(text)
+    left = " ".join(_escape_ass_text(t) for t in tokens[:break_idx])
+    right = " ".join(_escape_ass_text(t) for t in tokens[break_idx:])
+    return f"{left}\\N{right}"
+
+
+def _phrase_pop_tags(offset_ms: int, is_first: bool, is_last: bool, fade_out: bool) -> str:
+    """Return uniform line-level ASS pop-in & fade tags continuous across word sub-events."""
+    parts: list[str] = []
+    if is_first and is_last:
+        parts.append(rf"\fad(45,{45 if fade_out else 0})")
+    elif is_first:
+        parts.append(r"\fad(45,0)")
+    elif is_last and fade_out:
+        parts.append(r"\fad(0,45)")
+
+    if offset_ms <= 0:
+        parts.append(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)\t(85,160,\fscx100\fscy100)")
+    elif offset_ms < 85:
+        s0 = int(round(86 + 20 * (offset_ms / 85.0)))
+        t1 = max(10, 85 - offset_ms)
+        t2 = max(t1 + 10, 160 - offset_ms)
+        parts.append(rf"\fscx{s0}\fscy{s0}\t(0,{t1},\fscx106\fscy106)\t({t1},{t2},\fscx100\fscy100)")
+    elif offset_ms < 160:
+        s0 = int(round(106 - 6 * ((offset_ms - 85) / 75.0)))
+        t2 = max(10, 160 - offset_ms)
+        parts.append(rf"\fscx{s0}\fscy{s0}\t(0,{t2},\fscx100\fscy100)")
+
+    return f"{{{''.join(parts)}}}" if parts else ""
+
+
 def _build_rounded_pill_drawing(width: int, height: int) -> str:
     """Return an ASS \\p1 rounded capsule path in [0..width, 0..height] for centered \\an5\\pos."""
     r = height // 2
@@ -488,12 +594,18 @@ def generate_ass_content(
     hook_title: str | None = None,
     total_duration: float = 0.0,
 ) -> str:
-    """Generate clean Thai/English ASS subtitles + brief animated floating Hook Pill."""
+    """Generate clean Thai/English ASS subtitles with pro pop-in animation + Hook Pill."""
     width = int(resolve_cfg.get("width", 1080))
     height = int(resolve_cfg.get("height", 1920))
     font_name = str(render_cfg.get("font_name", "IBM Plex Sans Thai"))
     sub_size = int(render_cfg.get("subtitle_font_size", 66))
     sub_margin_v = int(render_cfg.get("subtitle_margin_v", 390))
+    sub_outline = float(render_cfg.get("subtitle_outline", 4.4))
+    sub_shadow = float(render_cfg.get("subtitle_shadow", 2.8))
+    highlight_raw = str(render_cfg.get("subtitle_highlight_color", "&H0038D4FF&")).strip()
+    highlight_style = highlight_raw.rstrip("&")
+    highlight_color = f"{highlight_style}&"
+    pop_anim = bool(render_cfg.get("subtitle_pop_animation", True))
     hook_size = int(render_cfg.get("hook_font_size", 46))
     hook_y = int(render_cfg.get("hook_margin_y", render_cfg.get("hook_margin_v", 195)))
     hook_dur = float(render_cfg.get("hook_duration_seconds", 3.0))
@@ -510,29 +622,30 @@ def generate_ass_content(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,&H0048D1FF,&H00121212,&H90000000,"
-        f"0,0,0,0,100,100,0,0,1,3.8,2,2,70,70,{sub_margin_v},1\n"
-        f"Style: HookPillBg,Arial,20,&H2014141E,&H2014141E,&H1048D1FF,&H00000000,"
-        f"0,0,0,0,100,100,0,0,1,3,0,5,0,0,0,1\n"
-        f"Style: HookBanner,{font_name},{hook_size},&H00FFFFFF,&H00FFFFFF,&H00101010,&H00000000,"
-        f"0,0,0,0,100,100,0,0,1,1.5,1,5,40,40,0,1\n\n"
+        f"Style: KaraokeWord,{font_name},{sub_size},&H00FFFFFF,{highlight_style},&H000D0D12,&HA8000000,"
+        f"0,0,0,0,100,100,0,0,1,{sub_outline:.1f},{sub_shadow:.1f},2,70,70,{sub_margin_v},1\n"
+        f"Style: HookPillBg,Arial,20,&H1A12141E,&H1A12141E,&H0038D4FF,&H88000000,"
+        f"0,0,0,0,100,100,0,0,1,3.2,3,5,0,0,0,1\n"
+        f"Style: HookBanner,{font_name},{hook_size},&H00FFFFFF,&H00FFFFFF,&H000C0C10,&H80000000,"
+        f"0,0,0,0,100,100,0,0,1,2.0,1.5,5,40,40,0,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
 
     events: list[str] = []
     if hook_title and total_duration > 0:
+        clean_hook = _normalize_mixed_thai_english(hook_title)
         show_dur = min(float(total_duration), max(1.2, hook_dur))
         out_end_ms = int(round(show_dur * 1000))
-        out_start_ms = max(350, out_end_ms - 280)
+        out_start_ms = max(350, out_end_ms - 260)
         anim_tags = (
-            rf"\an5\pos({width // 2},{hook_y})\fad(140,260)"
-            rf"\fscx65\fscy65\t(0,160,\fscx106\fscy106)\t(160,260,\fscx100\fscy100)"
-            rf"\t({out_start_ms},{out_end_ms},\fscx88\fscy88)"
+            rf"\an5\pos({width // 2},{hook_y})\fad(120,240)"
+            rf"\fscx65\fscy65\t(0,150,\fscx106\fscy106)\t(150,250,\fscx100\fscy100)"
+            rf"\t({out_start_ms},{out_end_ms},\fscx90\fscy90)"
         )
-        # Estimate capsule width generously so Thai text never overflows the pill
-        pill_w = max(380, min(920, int(len(hook_title) * hook_size * 0.60) + 140))
-        pill_h = int(hook_size * 2.0)
+        # Estimate capsule width using visual glyph width so Thai + emoji never overflow
+        pill_w = max(360, min(940, int(_visual_char_len(clean_hook) * hook_size * 0.64) + 130))
+        pill_h = int(hook_size * 2.05)
         pill_path = _build_rounded_pill_drawing(pill_w, pill_h)
         hook_end_ts = _format_ass_ts(show_dur)
         events.append(
@@ -541,38 +654,68 @@ def generate_ass_content(
         )
         events.append(
             f"Dialogue: 3,0:00:00.00,{hook_end_ts},HookBanner,,0,0,0,,"
-            f"{{{anim_tags}}}{_escape_ass_text(hook_title)}"
+            f"{{{anim_tags}}}{_escape_ass_text(clean_hook)}"
         )
 
-    for cue in subtitles:
+    for cue_idx, cue in enumerate(subtitles):
         words = cue.get("words") or []
+        next_start = float(subtitles[cue_idx + 1]["start"]) if cue_idx + 1 < len(subtitles) else None
+        cue_end_f = max(float(cue["start"]) + 0.12, float(cue["end"]))
+        fade_out = next_start is None or (next_start - cue_end_f) > 0.08
+
         if not words or len(words) == 1:
-            s = _format_ass_ts(float(cue["start"]))
-            e = _format_ass_ts(max(float(cue["start"]) + 0.12, float(cue["end"])))
-            events.append(f"Dialogue: 1,{s},{e},KaraokeWord,,0,0,0,,{_escape_ass_text(cue['text'])}")
+            s_cs = max(0, int(round(float(cue["start"]) * 100)))
+            e_cs = max(s_cs + 12, int(round(cue_end_f * 100)))
+            prefix_tags = _phrase_pop_tags(0, is_first=True, is_last=True, fade_out=fade_out) if pop_anim else ""
+            events.append(
+                f"Dialogue: 1,{_format_ass_cs(s_cs)},{_format_ass_cs(e_cs)},KaraokeWord,,0,0,0,,"
+                f"{prefix_tags}{_wrap_single_cue_text(str(cue['text']))}"
+            )
             continue
 
-        # Highlight spoken chunk cleanly in Warm Gold (#FFD148) without scaling Thai glyphs mid-line
-        for active_idx, active_w in enumerate(words):
-            w_start = float(active_w["start"])
-            if active_idx + 1 < len(words):
-                w_end = max(w_start + 0.08, float(words[active_idx + 1]["start"]))
-            else:
-                w_end = max(w_start + 0.12, float(active_w["end"]))
+        # Pre-compute centisecond-locked boundaries so active words never overlap or flicker
+        phrase_start_cs = max(0, int(round(float(words[0]["start"]) * 100)))
+        phrase_end_cs = max(phrase_start_cs + 12 * len(words), int(round(cue_end_f * 100)))
+        step_cs: list[int] = [phrase_start_cs]
+        for w in words[1:]:
+            ws_cs = int(round(float(w["start"]) * 100))
+            step_cs.append(max(step_cs[-1] + 8, ws_cs))
+        if phrase_end_cs <= step_cs[-1] + 8:
+            phrase_end_cs = step_cs[-1] + 10
+        step_cs.append(phrase_end_cs)
+
+        break_idx = _choose_line_break_index(words)
+
+        # Highlight spoken chunk cleanly in Warm Gold without scaling Thai glyphs mid-line
+        for active_idx in range(len(words)):
+            ev_start_cs = step_cs[active_idx]
+            ev_end_cs = step_cs[active_idx + 1]
+            offset_ms = (ev_start_cs - phrase_start_cs) * 10
+            prefix_tags = (
+                _phrase_pop_tags(
+                    offset_ms,
+                    is_first=(active_idx == 0),
+                    is_last=(active_idx == len(words) - 1),
+                    fade_out=fade_out,
+                )
+                if pop_anim
+                else ""
+            )
 
             rendered_tokens: list[str] = []
             for j, tok in enumerate(words):
                 clean_tok = _escape_ass_text(tok["text"])
                 if j == active_idx:
-                    rendered_tokens.append(
-                        r"{\c&H0048D1FF&}" + clean_tok + r"{\c&H00FFFFFF&}"
-                    )
+                    token_str = rf"{{\c{highlight_color}}}{clean_tok}{{\c&H00FFFFFF&}}"
                 else:
-                    rendered_tokens.append(clean_tok)
+                    token_str = clean_tok
+                if j > 0:
+                    rendered_tokens.append(r"\N" if break_idx is not None and j == break_idx else " ")
+                rendered_tokens.append(token_str)
 
-            line_text = " ".join(rendered_tokens)
+            line_text = prefix_tags + "".join(rendered_tokens)
             events.append(
-                f"Dialogue: 1,{_format_ass_ts(w_start)},{_format_ass_ts(w_end)},KaraokeWord,,0,0,0,,{line_text}"
+                f"Dialogue: 1,{_format_ass_cs(ev_start_cs)},{_format_ass_cs(ev_end_cs)},KaraokeWord,,0,0,0,,{line_text}"
             )
 
     return header + "\n".join(events) + "\n"

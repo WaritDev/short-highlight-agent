@@ -1,10 +1,11 @@
 """Step 4: Vertical 9:16 Preview Renderer using FFmpeg + h264_nvenc.
 
 Renders fast preview MP4s into Output_Shorts/ matching the DaVinci Resolve timeline:
-  - Teaser cold open + silence jump-cuts
+  - Teaser cold open + silence jump-cuts with frame-locked A/V sync
   - Dual-layer 9:16 composition (Gameplay top + Webcam bottom, or Gameplay-only)
+  - Dynamic smooth punch-in zoom on [ZOOM_IN] markers during reaction/clutch windows
   - Mic audio mastering (highpass=f=80, acompressor, loudnorm=I=-14:TP=-1.5:LRA=11) + game mix
-  - Burned-in top hook banner + safe-zone word-highlighted .ass subtitles
+  - Burned-in animated Hook Pill + safe-zone pop-in Thai/English .ass subtitles
 """
 
 from __future__ import annotations
@@ -49,26 +50,158 @@ def collect_sfx_events(
     sfx_dir: Path | None,
     timeline_markers: list[dict[str, Any]],
     total_duration: float,
-    max_hits: int = 4,
+    max_hits: int = 5,
+    teaser_end: float | None = None,
 ) -> list[tuple[float, Path]]:
-    """Map [SFX_HIT] and [ZOOM_IN] timeline markers to local boom/whoosh WAV assets."""
+    """Map [SFX_HIT], [ZOOM_IN], and teaser-to-main transition to local boom/whoosh WAV assets."""
     if sfx_dir is None or not sfx_dir.is_dir():
         return []
     boom_wav = sfx_dir / "boom.wav"
     whoosh_wav = sfx_dir / "whoosh.wav"
-    events: list[tuple[float, Path]] = []
+    candidates: list[tuple[float, Path]] = []
     for mk in timeline_markers:
         label = str(mk.get("label", "")).upper()
         t = float(mk.get("timeline_time", 0.0))
         if t <= 0.1 or t >= max(0.2, total_duration - 0.2):
             continue
-        if "SFX" in label and boom_wav.is_file():
-            events.append((t, boom_wav))
+        if "WHOOSH" in label and whoosh_wav.is_file():
+            candidates.append((t, whoosh_wav))
+        elif "SFX" in label and boom_wav.is_file():
+            candidates.append((t, boom_wav))
         elif "ZOOM" in label and whoosh_wav.is_file():
-            events.append((t, whoosh_wav))
+            candidates.append((t, whoosh_wav))
+
+    if (
+        teaser_end is not None
+        and 0.25 < teaser_end < max(0.4, total_duration - 0.35)
+        and whoosh_wav.is_file()
+    ):
+        candidates.append((float(teaser_end), whoosh_wav))
+
+    # Sort chronologically and deduplicate SFX events closer than 0.65s so audio stays punchy
+    candidates.sort(key=lambda item: item[0])
+    events: list[tuple[float, Path]] = []
+    for t, path in candidates:
+        if events and abs(t - events[-1][0]) < 0.65:
+            continue
+        events.append((t, path))
         if len(events) >= max_hits:
             break
     return events
+
+
+def _cover_dimensions(src_w: int, src_h: int, dst_w: int, dst_h: int) -> tuple[int, int]:
+    """Compute aspect-preserving cover dimensions >= (dst_w, dst_h), rounded to even pixels."""
+    if src_w <= 0 or src_h <= 0:
+        return dst_w, dst_h
+    scale_factor = max(dst_w / float(src_w), dst_h / float(src_h))
+    w = max(dst_w, int(round((src_w * scale_factor) / 2.0)) * 2)
+    h = max(dst_h, int(round((src_h * scale_factor) / 2.0)) * 2)
+    return w, h
+
+
+def _collect_zoom_windows(
+    timeline_markers: list[dict[str, Any]] | None,
+    mode: str,
+    total_duration: float,
+    render_cfg: dict[str, Any],
+) -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    """Build smooth (start, end, zoom_delta) windows for gameplay and webcam panes."""
+    if not timeline_markers or not bool(render_cfg.get("zoom_enabled", True)):
+        return [], []
+
+    wc_scale = max(1.0, float(render_cfg.get("zoom_webcam_scale", 1.16)))
+    gp_scale = max(1.0, float(render_cfg.get("zoom_gameplay_scale", 1.14)))
+    companion_scale = max(1.0, float(render_cfg.get("zoom_companion_scale", 1.06)))
+    zoom_dur = max(0.8, float(render_cfg.get("zoom_duration_seconds", 1.65)))
+
+    zoom_markers = [
+        mk for mk in timeline_markers if "ZOOM" in str(mk.get("label", "")).upper()
+    ]
+    zoom_markers.sort(key=lambda mk: float(mk.get("timeline_time", 0.0)))
+
+    gp_windows: list[tuple[float, float, float]] = []
+    wc_windows: list[tuple[float, float, float]] = []
+    last_t = -10.0
+
+    for mk in zoom_markers:
+        t_mk = float(mk.get("timeline_time", 0.0))
+        if t_mk - last_t < 1.8:
+            continue
+        t0 = max(0.0, t_mk - 0.08)
+        t1 = min(total_duration, t0 + zoom_dur) if total_duration > 0 else (t0 + zoom_dur)
+        if t1 - t0 < 0.65 and total_duration > 0.65:
+            t0 = max(0.0, t1 - 0.65)
+        if t1 - t0 < 0.45:
+            continue
+        last_t = t_mk
+
+        note = str(mk.get("note", "")).lower()
+        if mode != "split_webcam":
+            gp_delta = gp_scale - 1.0
+            wc_delta = 0.0
+        else:
+            face_hit = any(k in note for k in ("หน้า", "เหวอ", "ซูมหน้า", "ขำ", "ช็อก", "face", "cam", "webcam", "react"))
+            gp_hit = any(k in note for k in ("ยิง", "คลัทช์", "ป้อม", "หัว", "ช็อต", "เกม", "gameplay", "aim", "clutch", "kill", "headshot"))
+            if gp_hit and not face_hit:
+                gp_delta = gp_scale - 1.0
+                wc_delta = companion_scale - 1.0
+            else:
+                wc_delta = wc_scale - 1.0
+                gp_delta = companion_scale - 1.0
+
+        if gp_delta > 0.005:
+            gp_windows.append((round(t0, 3), round(t1, 3), round(gp_delta, 3)))
+        if wc_delta > 0.005:
+            wc_windows.append((round(t0, 3), round(t1, 3), round(wc_delta, 3)))
+
+        if len(gp_windows) >= 6 or len(wc_windows) >= 6:
+            break
+
+    return gp_windows, wc_windows
+
+
+def _build_zoom_expr(windows: list[tuple[float, float, float]]) -> str:
+    """Build an FFmpeg per-frame raised-cosine punch-in zoom expression (1.0 .. 1.0+delta)."""
+    terms = [
+        f"{delta:.3f}*0.5*(1-cos(PI*min(clip((t-{t0:.3f})/0.20,0,1),clip(({t1:.3f}-t)/0.35,0,1))))"
+        for t0, t1, delta in windows
+    ]
+    combined = terms[0]
+    for term in terms[1:]:
+        combined = f"max({combined},{term})"
+    return f"(1+{combined})"
+
+
+def _build_pane_filter(
+    in_label: str,
+    out_label: str,
+    src_crop: dict[str, Any],
+    out_w: int,
+    pane_h: int,
+    windows: list[tuple[float, float, float]],
+    y_anchor: float = 0.50,
+) -> str:
+    """Build crop + static or dynamic punch-in scale/crop filter chain for one 9:16 pane."""
+    cx = int(src_crop["x"])
+    cy = int(src_crop["y"])
+    cw = int(src_crop["w"])
+    ch = int(src_crop["h"])
+
+    if not windows:
+        return (
+            f"{in_label}crop=w={cw}:h={ch}:x={cx}:y={cy},"
+            f"scale={out_w}:{pane_h}:force_original_aspect_ratio=increase,"
+            f"setsar=1,crop={out_w}:{pane_h}{out_label};"
+        )
+
+    base_w, base_h = _cover_dimensions(cw, ch, out_w, pane_h)
+    zoom_expr = _build_zoom_expr(windows)
+    return (
+        f"{in_label}crop=w={cw}:h={ch}:x={cx}:y={cy},"
+        f"scale=w='trunc({base_w}*{zoom_expr}/2)*2':h='trunc({base_h}*{zoom_expr}/2)*2':eval=frame:flags=bicubic,"
+        f"setsar=1,crop=w={out_w}:h={pane_h}:x='(iw-{out_w})/2':y='(ih-{pane_h})*{y_anchor:.2f}'{out_label};"
+    )
 
 
 def build_ffmpeg_filtergraph(
@@ -83,8 +216,9 @@ def build_ffmpeg_filtergraph(
     total_duration: float | None = None,
     has_bgm: bool = False,
     sfx_events: list[tuple[float, Path]] | None = None,
+    timeline_markers: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Construct the complete FFmpeg filter_complex script for 9:16 jump-cut + mastering + BGM/SFX + burn-in."""
+    """Construct the complete FFmpeg filter_complex script for 9:16 jump-cut + zoom + mastering + BGM/SFX + burn-in."""
     if not timeline_segments:
         raise ValueError("Cannot build filtergraph with empty timeline_segments.")
 
@@ -95,6 +229,7 @@ def build_ffmpeg_filtergraph(
     out_h = int(resolve_cfg.get("height", 1920))
     fps = int(resolve_cfg.get("fps", 60))
     audio_sr = int(render_cfg.get("audio_sample_rate", 48000))
+    crossfade_s = max(0.005, float(render_cfg.get("audio_crossfade_seconds", 0.020)))
     clip_dur = float(total_duration or sum(float(s.get("duration", 0.0)) for s in timeline_segments))
 
     mic_order = int(media_info.get("mic_audio_order", 0))
@@ -106,14 +241,14 @@ def build_ffmpeg_filtergraph(
 
     lines: list[str] = []
 
-    # 1. Split video & audio streams cleanly for multi-segment trim+concat with edge afade
+    # 1. Split video & audio streams with microsecond trim + per-segment CFR fps lock (zero A/V sync drift)
     if n_segs == 1:
         seg = timeline_segments[0]
-        s, e = seg["source_start"], seg["source_end"]
-        lines.append(f"[0:v:0]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[vraw];")
-        lines.append(f"[0:a:{mic_order}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[mraw];")
+        s, e = float(seg["source_start"]), float(seg["source_end"])
+        lines.append(f"[0:v:0]trim=start={s:.6f}:end={e:.6f},setpts=PTS-STARTPTS,fps={fps},setsar=1[vraw];")
+        lines.append(f"[0:a:{mic_order}]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS[mraw];")
         if has_game_track:
-            lines.append(f"[0:a:{int(game_order)}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS[graw];")
+            lines.append(f"[0:a:{int(game_order)}]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS[graw];")
     else:
         v_labels = "".join(f"[vin{i}]" for i in range(n_segs))
         m_labels = "".join(f"[min{i}]" for i in range(n_segs))
@@ -127,20 +262,22 @@ def build_ffmpeg_filtergraph(
         m_cat_in: list[str] = []
         g_cat_in: list[str] = []
         for i, seg in enumerate(timeline_segments):
-            s, e = seg["source_start"], seg["source_end"]
-            seg_dur = max(0.05, float(e) - float(s))
-            fade_d = min(0.015, seg_dur * 0.15)
+            s, e = float(seg["source_start"]), float(seg["source_end"])
+            seg_dur = max(0.05, e - s)
+            fade_d = min(crossfade_s, seg_dur * 0.15)
             fade_out_st = max(0.0, seg_dur - fade_d)
             afade = (
                 f",afade=t=in:st=0:d={fade_d:.3f},"
                 f"afade=t=out:st={fade_out_st:.3f}:d={fade_d:.3f}"
             )
-            lines.append(f"[vin{i}]trim=start={s:.3f}:end={e:.3f},setpts=PTS-STARTPTS[vseg{i}];")
-            lines.append(f"[min{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{afade}[mseg{i}];")
+            lines.append(
+                f"[vin{i}]trim=start={s:.6f}:end={e:.6f},setpts=PTS-STARTPTS,fps={fps},setsar=1[vseg{i}];"
+            )
+            lines.append(f"[min{i}]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS{afade}[mseg{i}];")
             v_cat_in.append(f"[vseg{i}]")
             m_cat_in.append(f"[mseg{i}]")
             if has_game_track:
-                lines.append(f"[gin{i}]atrim=start={s:.3f}:end={e:.3f},asetpts=PTS-STARTPTS{afade}[gseg{i}];")
+                lines.append(f"[gin{i}]atrim=start={s:.6f}:end={e:.6f},asetpts=PTS-STARTPTS{afade}[gseg{i}];")
                 g_cat_in.append(f"[gseg{i}]")
 
         lines.append(f"{''.join(v_cat_in)}concat=n={n_segs}:v=1:a=0[vraw];")
@@ -148,34 +285,32 @@ def build_ffmpeg_filtergraph(
         if has_game_track:
             lines.append(f"{''.join(g_cat_in)}concat=n={n_segs}:v=0:a=1[graw];")
 
-    # 2. Compose 9:16 vertical layout (Gameplay top + Webcam bottom, or Gameplay-only)
+    # 2. Compose 9:16 vertical layout with dynamic [ZOOM_IN] punch-in emphasis
     mode = str(obs_layout.get("mode", "split_webcam"))
     gp = obs_layout.get("gameplay_crop") or {"x": 260, "y": 0, "w": 1080, "h": 1080}
     wc = obs_layout.get("webcam_crop") or {"x": 1350, "y": 760, "w": 560, "h": 315}
     top_h = int(obs_layout.get("split_top_height", 1260))
     bot_h = int(obs_layout.get("split_bottom_height", out_h - top_h))
 
+    gp_windows, wc_windows = _collect_zoom_windows(
+        timeline_markers=timeline_markers,
+        mode=mode,
+        total_duration=clip_dur,
+        render_cfg=render_cfg,
+    )
+
     if mode == "split_webcam":
         lines.append("[vraw]split=2[vgp_src][vwc_src];")
+        lines.append(_build_pane_filter("[vgp_src]", "[vtop]", gp, out_w, top_h, gp_windows, y_anchor=0.50))
+        lines.append(_build_pane_filter("[vwc_src]", "[vbot]", wc, out_w, bot_h, wc_windows, y_anchor=0.35))
         lines.append(
-            f"[vgp_src]crop=w={int(gp['w'])}:h={int(gp['h'])}:x={int(gp['x'])}:y={int(gp['y'])},"
-            f"scale={out_w}:{top_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{top_h}[vtop];"
+            f"[vtop][vbot]vstack=inputs=2,"
+            f"drawbox=x=0:y={max(0, top_h - 2)}:w={out_w}:h=4:color=0x16161E@0.92:t=fill[vlayout];"
         )
-        lines.append(
-            f"[vwc_src]crop=w={int(wc['w'])}:h={int(wc['h'])}:x={int(wc['x'])}:y={int(wc['y'])},"
-            f"scale={out_w}:{bot_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{bot_h}[vbot];"
-        )
-        lines.append("[vtop][vbot]vstack=inputs=2[vlayout];")
     else:
-        lines.append(
-            f"[vraw]crop=w={int(gp['w'])}:h={int(gp['h'])}:x={int(gp['x'])}:y={int(gp['y'])},"
-            f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase,"
-            f"crop={out_w}:{out_h}[vlayout];"
-        )
+        lines.append(_build_pane_filter("[vraw]", "[vlayout]", gp, out_w, out_h, gp_windows, y_anchor=0.50))
 
-    # 3. Lock SAR 1:1, normalize FPS, and burn-in ASS animated hook pill + clean Thai subtitles
+    # 3. Lock SAR 1:1, normalize FPS, and burn-in ASS animated hook pill + clean Thai/English subtitles
     ass_filter = f"ass={ass_filename}"
     if fonts_dir:
         ass_filter += f":fontsdir={_escape_filter_path(fonts_dir)}"
@@ -185,6 +320,7 @@ def build_ffmpeg_filtergraph(
     lines.append(
         "[mraw]highpass=f=80,"
         "acompressor=threshold=-18dB:ratio=3.5:attack=10:release=120,"
+        "equalizer=f=3200:t=q:w=1.2:g=1.5,"
         f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample={audio_sr},aformat=channel_layouts=stereo[mmaster];"
     )
     if has_game_track:
@@ -205,7 +341,7 @@ def build_ffmpeg_filtergraph(
         bgm_fade_out_st = max(0.0, clip_dur - 0.8)
         lines.append(
             f"[{next_input_idx}:a]atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d=0.35,afade=t=out:st={bgm_fade_out_st:.3f}:d=0.8,"
+            f"highpass=f=120,afade=t=in:st=0:d=0.35,afade=t=out:st={bgm_fade_out_st:.3f}:d=0.8,"
             f"volume={bgm_vol:.2f},aresample={audio_sr},aformat=channel_layouts=stereo[bgm_pre];"
         )
         lines.append(
@@ -345,17 +481,23 @@ def render_clip_preview(
             clip_id=str(package["clip"].get("clip_id", "clip_01")),
         )
 
+    timeline_segments = timeline_plan["timeline_segments"]
+    teaser_end: float | None = None
+    if timeline_segments and timeline_segments[0].get("is_teaser"):
+        teaser_end = float(timeline_segments[0].get("timeline_end", 0.0))
+
     sfx_events: list[tuple[float, Path]] = []
     if bool(render_cfg.get("sfx_enabled", True)):
         sfx_events = collect_sfx_events(
             sfx_dir=resolved_paths.get("sfx_dir"),
             timeline_markers=timeline_plan.get("timeline_markers", []),
             total_duration=total_dur,
+            teaser_end=teaser_end,
         )
 
     filter_script_path = package_dir / "render_filter.txt"
     filter_text = build_ffmpeg_filtergraph(
-        timeline_segments=timeline_plan["timeline_segments"],
+        timeline_segments=timeline_segments,
         media_info=media_info,
         obs_layout=obs_layout,
         resolve_cfg=resolve_cfg,
@@ -366,6 +508,7 @@ def render_clip_preview(
         total_duration=total_dur,
         has_bgm=bgm_path is not None,
         sfx_events=sfx_events,
+        timeline_markers=timeline_plan.get("timeline_markers", []),
     )
     filter_script_path.write_text(filter_text, encoding="utf-8")
 

@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import datetime as dt
 import html
+import json
 import logging
 import socket
 import time
@@ -29,8 +30,13 @@ from pipeline_utils import (
     setup_logger,
     wsl_to_windows_path,
 )
-from step1_audio_transcribe import is_file_unlocked, retranscribe_clip_windows, run_step1
-from step2_llm_curator import refine_curated_clips_transcripts, run_step2
+from step1_audio_transcribe import (
+    is_file_unlocked,
+    merge_refined_clip_segments,
+    retranscribe_clip_windows,
+    run_step1,
+)
+from step2_llm_curator import run_step2, verify_and_proofread_subtitles
 from step3_resolve_exporter import run_step3
 from step4_preview_render import run_step4
 
@@ -324,27 +330,52 @@ def run_pipeline(
         logger=logger,
     )
 
-    # Step 2b (Precision Polish): Optionally re-transcribe selected clips if precision_model_size
-    # is set, then ALWAYS run focused Pass 3 line-by-line Thai/English repair via gemma4:12b
+    # Step 2b (Precision Polish & Dedicated Subtitle Verification):
+    # 1) While Ollama is unloaded (16GB VRAM safety), optionally re-transcribe selected clips
+    #    with VAD-gated bilingual Whisper and unload Whisper before Ollama reloads.
+    # 2) Run dedicated two-step Pass 3a+3b Thai+English subtitle proofreading via gemma4:12b.
     mic_wav_str = step1_data.get("mic_wav_path")
     selected_clips = step2_data.get("selected_clips") or []
     if selected_clips:
         whisper_cfg = config.get("whisper", {})
-        if whisper_cfg.get("precision_model_size") and mic_wav_str and Path(mic_wav_str).exists():
-            refined_segs = retranscribe_clip_windows(
-                wav_path=Path(mic_wav_str),
-                clips=selected_clips,
-                whisper_cfg=whisper_cfg,
-                logger=logger,
-            )
-            if refined_segs:
-                step1_data["transcript_segments"] = refined_segs
-        refine_curated_clips_transcripts(
+        if (
+            whisper_cfg.get("precision_retranscribe", True) is not False
+            and mic_wav_str
+            and Path(mic_wav_str).exists()
+        ):
+            try:
+                refined_segs = retranscribe_clip_windows(
+                    wav_path=Path(mic_wav_str),
+                    clips=selected_clips,
+                    whisper_cfg=whisper_cfg,
+                    logger=logger,
+                )
+                if refined_segs:
+                    step1_data["transcript_segments"] = merge_refined_clip_segments(
+                        base_segments=step1_data.get("transcript_segments") or [],
+                        refined_segments=refined_segs,
+                        clips=selected_clips,
+                    )
+                    step1_json = run_dir / "step1_output.json"
+                    if step1_json.exists():
+                        step1_json.write_text(
+                            json.dumps(step1_data, indent=2, ensure_ascii=False),
+                            encoding="utf-8",
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "Precision clip re-transcription failed (%s); keeping Stage 1 transcript.",
+                    exc,
+                )
+
+        verified_clips = verify_and_proofread_subtitles(
             config=config,
             clips=selected_clips,
-            refined_segments=step1_data.get("transcript_segments") or [],
+            transcript_segments=step1_data.get("transcript_segments") or [],
+            run_dir=run_dir,
             logger=logger,
         )
+        step2_data["selected_clips"] = verified_clips
 
     # Step 3: DaVinci Resolve FCPXML 1.9 + SRT + ASS export
     step3_data = run_step3(

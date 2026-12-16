@@ -76,6 +76,34 @@ ollama:
   keyframe_percentages: [0.05, 0.22, 0.40, 0.60, 0.80, 0.95]
   keyframe_width: 640
   unload_after_use: true
+  # Dedicated Pass 3 subtitle verification & Thai+English proofreading layer
+  subtitle_verification:
+    enabled: true
+    two_step: true
+    pass3a_temperature: 0.15
+    pass3b_temperature: 0.05
+    include_keyframes: false
+    max_keyframes: 2
+    low_confidence_threshold: 0.60
+    high_confidence_threshold: 0.85
+    max_hook_chars: 26
+    max_length_expansion_ratio: 2.5
+    custom_glossary:
+      - "Valorant"
+      - "Steam"
+      - "YouTube"
+      - "Twitch"
+      - "Discord"
+      - "OBS"
+      - "AI"
+      - "ฟลอว์เลส (flawless)"
+      - "สตรีม (stream)"
+      - "คลัทช์ (clutch)"
+      - "สไปค์ (spike)"
+      - "อัลติ (ulti)"
+      - "โลว์แล้ว (low)"
+      - "คัฟเวอร์ (cover)"
+      - "โบร (bro)"
 
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)

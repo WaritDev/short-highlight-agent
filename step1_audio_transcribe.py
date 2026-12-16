@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,21 @@ from pipeline_utils import (
 )
 
 _HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+
+# Concise natural Thai+English gaming prompt (avoids meta-phrases that Whisper echoes on silence)
+_DEFAULT_BILINGUAL_INITIAL_PROMPT = (
+    "เออ bro, nice try, clutch, spike, eco, mid, Steam, Twitch, YouTube, TikTok, Discord, Valorant."
+)
+_DEFAULT_GAMING_HOTWORDS = (
+    "Valorant Steam Twitch YouTube TikTok Discord OBS AI highlight bro clutch spike "
+    "eco mid push peek open low flawless GG nice try"
+)
+# Detect stray non-Thai/non-English scripts (Japanese, CJK, Hangul, Cyrillic, Arabic, Latin diacritics)
+_FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u00c0-\u024f\u0400-\u04ff\u0600-\u06ff\u1e00-\u1eff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]"
+)
+_REPEAT_SHORT_TOKEN_RE = re.compile(r"(\S{1,4})(?:\s+\1){3,}")
+_MULTI_SPACE_RE = re.compile(r"\s{2,}")
 
 
 def is_file_unlocked(
@@ -559,6 +575,70 @@ def _register_windows_cuda_dll_dirs() -> None:
                 pass
 
 
+def _is_turbo_model(model_name: str) -> bool:
+    return "turbo" in model_name.lower()
+
+
+def _is_whisper_model_cached(model_size: str) -> bool:
+    """Return True if a faster-whisper model directory or HuggingFace snapshot is cached locally."""
+    candidate = Path(model_size)
+    if candidate.exists():
+        return True
+    hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
+    if not hub_dir.is_dir():
+        return False
+    target_suffix = f"faster-whisper-{model_size}".lower()
+    for entry in hub_dir.iterdir():
+        if entry.is_dir() and entry.name.lower().endswith(target_suffix):
+            return any(entry.iterdir())
+    return False
+
+
+def _is_artifact_only_text(text: str) -> bool:
+    """Return True for empty text, combining-only marks, or isolated Thai short vowel 'ะ'."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if stripped == "ะ":
+        return True
+    return all(unicodedata.category(ch) in {"Mn", "Mc", "Cf"} for ch in stripped)
+
+
+def _sanitize_segment_text(text: str) -> str:
+    """Normalize Thai Unicode to NFC and collapse 4+ repetitive filler syllables."""
+    cleaned = unicodedata.normalize("NFC", str(text)).strip()
+    if not cleaned:
+        return ""
+    cleaned = _REPEAT_SHORT_TOKEN_RE.sub(r"\1 \1 \1", cleaned)
+    return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+
+
+def _compute_segment_confidence(
+    words: list[dict[str, Any]],
+    text: str,
+    detected_language: str = "",
+) -> dict[str, Any]:
+    """Compute segment avg/min word probability and low-confidence flag for Pass 3 proofreading."""
+    probs: list[float] = []
+    for w in words:
+        try:
+            probs.append(float(w.get("probability", 1.0)))
+        except (TypeError, ValueError):
+            probs.append(1.0)
+    avg_prob = round(sum(probs) / len(probs), 3) if probs else 1.0
+    min_prob = round(min(probs), 3) if probs else 1.0
+    has_foreign_leak = bool(_FOREIGN_SCRIPT_RE.search(text))
+    low_conf = bool(min_prob < 0.15 or avg_prob < 0.68 or has_foreign_leak)
+    meta: dict[str, Any] = {
+        "avg_prob": avg_prob,
+        "min_prob": min_prob,
+        "low_confidence": low_conf,
+    }
+    if detected_language:
+        meta["detected_language"] = detected_language
+    return meta
+
+
 def split_segments_on_word_gaps(
     segments: list[dict[str, Any]],
     max_gap_seconds: float = 0.40,
@@ -566,10 +646,15 @@ def split_segments_on_word_gaps(
     """Split Whisper segments across internal pauses > max_gap_seconds so subtitles stay tight."""
     out: list[dict[str, Any]] = []
     for seg in segments:
+        detected_lang = str(seg.get("detected_language") or "").strip()
         words = seg.get("words") or []
         if not words:
-            if str(seg.get("text", "")).strip():
-                out.append(seg)
+            text = _sanitize_segment_text(str(seg.get("text", "")))
+            if not _is_artifact_only_text(text):
+                item = dict(seg)
+                item["text"] = text
+                item.update(_compute_segment_confidence([], text, detected_lang))
+                out.append(item)
             continue
 
         groups: list[list[dict[str, Any]]] = [[dict(words[0])]]
@@ -586,24 +671,52 @@ def split_segments_on_word_gaps(
                 groups[-1].append(w)
 
         for grp in groups:
-            text = (
+            raw_text = (
                 str(seg.get("text", "")).strip()
                 if len(groups) == 1 and str(seg.get("text", "")).strip()
                 else "".join(str(w.get("word", "")) for w in grp).strip()
             )
-            if not text:
+            text = _sanitize_segment_text(raw_text)
+            if _is_artifact_only_text(text):
                 continue
             g_start = round(float(grp[0]["start"]), 3)
             g_end = round(max(g_start + 0.08, float(grp[-1]["end"])), 3)
+            conf = _compute_segment_confidence(grp, text, detected_lang)
             out.append(
                 {
                     "start": g_start,
                     "end": g_end,
                     "text": text,
                     "words": grp,
+                    **conf,
                 }
             )
     return out
+
+
+def _choose_chunk_language(
+    model: Any,
+    audio_chunk: Any,
+    duration_seconds: float,
+    default_language: str = "th",
+) -> str:
+    """Constrained Thai vs English gate on a VAD speech chunk (prevents 99-lang misdetection)."""
+    if default_language != "th" or duration_seconds < 0.32:
+        return default_language
+    detect_fn = getattr(model, "detect_language", None)
+    if not callable(detect_fn):
+        return default_language
+    try:
+        _, _, all_probs = detect_fn(audio=audio_chunk)
+        prob_map = {str(lang): float(prob) for lang, prob in all_probs}
+    except Exception:
+        return default_language
+
+    p_th = prob_map.get("th", 0.0)
+    p_en = prob_map.get("en", 0.0)
+    if p_en >= 0.68 and p_en > p_th * 2.5 and p_th <= 0.12:
+        return "en"
+    return "th"
 
 
 def transcribe_audio_with_whisper(
@@ -624,6 +737,7 @@ def transcribe_audio_with_whisper(
     word_timestamps = bool(whisper_cfg.get("word_timestamps", True))
     vad_filter = bool(whisper_cfg.get("vad_filter", True))
     beam_size = int(whisper_cfg.get("beam_size", 5))
+    multilingual = bool(whisper_cfg.get("multilingual", False))
 
     if logger:
         logger.info(
@@ -646,29 +760,44 @@ def transcribe_audio_with_whisper(
             "word_timestamps": word_timestamps,
             "vad_filter": vad_filter,
             "beam_size": beam_size,
+            "repetition_penalty": float(whisper_cfg.get("repetition_penalty", 1.08)),
+            "no_repeat_ngram_size": int(whisper_cfg.get("no_repeat_ngram_size", 3)),
         }
         if "multilingual" in whisper_cfg:
-            transcribe_kwargs["multilingual"] = bool(whisper_cfg["multilingual"])
+            transcribe_kwargs["multilingual"] = multilingual
         if "condition_on_previous_text" in whisper_cfg:
             transcribe_kwargs["condition_on_previous_text"] = bool(
                 whisper_cfg["condition_on_previous_text"]
+            )
+        if whisper_cfg.get("compression_ratio_threshold") is not None:
+            transcribe_kwargs["compression_ratio_threshold"] = float(
+                whisper_cfg["compression_ratio_threshold"]
             )
         if whisper_cfg.get("hallucination_silence_threshold") is not None:
             transcribe_kwargs["hallucination_silence_threshold"] = float(
                 whisper_cfg["hallucination_silence_threshold"]
             )
-        if whisper_cfg.get("initial_prompt"):
-            transcribe_kwargs["initial_prompt"] = str(whisper_cfg["initial_prompt"])
+
+        initial_prompt = whisper_cfg.get("initial_prompt")
+        if initial_prompt:
+            transcribe_kwargs["initial_prompt"] = str(initial_prompt)
+        elif language == "th" and not multilingual:
+            transcribe_kwargs["initial_prompt"] = _DEFAULT_BILINGUAL_INITIAL_PROMPT
+
         if whisper_cfg.get("hotwords"):
             transcribe_kwargs["hotwords"] = str(whisper_cfg["hotwords"])
+        elif not _is_turbo_model(model_size):
+            transcribe_kwargs["hotwords"] = _DEFAULT_GAMING_HOTWORDS
+
         if isinstance(whisper_cfg.get("vad_parameters"), dict):
             transcribe_kwargs["vad_parameters"] = whisper_cfg["vad_parameters"]
 
         segments_iter, info = model.transcribe(audio_input, **transcribe_kwargs)
+        detected_lang = str(getattr(info, "language", language) or language)
         if logger:
             logger.info(
                 "Transcribing audio (detected_language=%s, prob=%.2f)...",
-                getattr(info, "language", language),
+                detected_lang,
                 getattr(info, "language_probability", 1.0),
             )
         for seg in segments_iter:
@@ -688,6 +817,7 @@ def transcribe_audio_with_whisper(
                     "end": round(float(seg.end) + time_offset, 3),
                     "text": str(seg.text).strip(),
                     "words": words_list,
+                    "detected_language": detected_lang,
                 }
             )
     finally:
@@ -701,19 +831,40 @@ def transcribe_audio_with_whisper(
     return tight_segments
 
 
+def _resolve_precision_model(whisper_cfg: dict[str, Any]) -> str | None:
+    """Resolve the precision Whisper model for selected clips, or None if explicitly disabled."""
+    if whisper_cfg.get("precision_retranscribe") is False:
+        return None
+    raw_prec = str(whisper_cfg.get("precision_model_size") or "").strip()
+    if raw_prec.lower() in {"off", "none", "false", "disabled"}:
+        return None
+    if raw_prec:
+        return raw_prec
+    if _is_whisper_model_cached("large-v3"):
+        return "large-v3"
+    fallback = str(whisper_cfg.get("model_size", "large-v3-turbo")).strip()
+    return fallback or None
+
+
 def retranscribe_clip_windows(
     wav_path: Path,
     clips: list[dict[str, Any]],
     whisper_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
 ) -> list[dict[str, Any]]:
-    """Run high-precision large-v3 multilingual Whisper pass ONLY on the final 2-5 selected clips."""
-    precision_model = str(whisper_cfg.get("precision_model_size") or "").strip()
+    """Run VAD-chunked bilingual Thai/English Whisper pass ONLY on the final 2-5 selected clips."""
+    precision_model = _resolve_precision_model(whisper_cfg)
     if not precision_model or not wav_path.exists() or not clips:
         return []
 
     _register_windows_cuda_dll_dirs()
     from faster_whisper import WhisperModel  # type: ignore
+
+    try:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps  # type: ignore
+    except ImportError:
+        VadOptions = None  # type: ignore
+        get_speech_timestamps = None  # type: ignore
 
     sr, wav_audio = _read_wav_mono_float32(wav_path)
     if sr <= 0 or wav_audio.size == 0:
@@ -722,18 +873,27 @@ def retranscribe_clip_windows(
     device = str(whisper_cfg.get("device", "cuda"))
     compute_type = str(whisper_cfg.get("compute_type", "float16"))
     language = str(whisper_cfg.get("language", "th"))
+    bilingual_gate = bool(whisper_cfg.get("precision_multilingual", True)) and language == "th"
+    beam_size = int(whisper_cfg.get("precision_beam_size", 5))
+    explicit_hotwords = str(whisper_cfg.get("hotwords") or "").strip()
+    hotwords = explicit_hotwords or ("" if _is_turbo_model(precision_model) else _DEFAULT_GAMING_HOTWORDS)
 
     if logger:
         logger.info(
-            "Running high-precision Whisper (%s, multilingual=%s) on %d selected clips...",
+            "Running high-precision Whisper (%s, bilingual_gate=%s) on %d selected clips...",
             precision_model,
-            bool(whisper_cfg.get("precision_multilingual", True)),
+            bilingual_gate,
             len(clips),
         )
 
     model = WhisperModel(precision_model, device=device, compute_type=compute_type)
     refined_segments: list[dict[str, Any]] = []
     try:
+        vad_opts = (
+            VadOptions(min_silence_duration_ms=450, speech_pad_ms=200, threshold=0.35)
+            if VadOptions is not None
+            else None
+        )
         for clip in clips:
             c_start = max(0.0, float(clip["start_time"]))
             c_end = float(clip["end_time"])
@@ -743,45 +903,100 @@ def retranscribe_clip_windows(
                 continue
 
             slice_audio = wav_audio[i0:i1]
-            kwargs: dict[str, Any] = {
-                "language": language,
-                "word_timestamps": True,
-                "vad_filter": True,
-                "beam_size": 5,
-                "multilingual": bool(whisper_cfg.get("precision_multilingual", True)),
-                "condition_on_previous_text": False,
-            }
-            if whisper_cfg.get("initial_prompt"):
-                kwargs["initial_prompt"] = str(whisper_cfg["initial_prompt"])
-            if isinstance(whisper_cfg.get("vad_parameters"), dict):
-                kwargs["vad_parameters"] = whisper_cfg["vad_parameters"]
+            speech_chunks: list[tuple[int, int]] = []
+            if get_speech_timestamps is not None and vad_opts is not None:
+                try:
+                    raw_chunks = get_speech_timestamps(slice_audio, vad_opts, sampling_rate=sr)
+                    speech_chunks = [(int(ch["start"]), int(ch["end"])) for ch in raw_chunks]
+                except Exception:
+                    speech_chunks = []
 
-            segs_iter, _ = model.transcribe(slice_audio, **kwargs)
+            use_vad_filter = False
+            if not speech_chunks:
+                speech_chunks = [(0, len(slice_audio))]
+                use_vad_filter = True
+
             clip_raw: list[dict[str, Any]] = []
-            for seg in segs_iter:
-                words_list = [
-                    {
-                        "start": round(float(w.start) + c_start, 3),
-                        "end": round(float(w.end) + c_start, 3),
-                        "word": str(w.word),
-                        "probability": round(float(getattr(w, "probability", 1.0)), 3),
-                    }
-                    for w in (getattr(seg, "words", None) or [])
-                ]
-                clip_raw.append(
-                    {
-                        "start": round(float(seg.start) + c_start, 3),
-                        "end": round(float(seg.end) + c_start, 3),
-                        "text": str(seg.text).strip(),
-                        "words": words_list,
-                    }
+            for s_idx, e_idx in speech_chunks:
+                sub_audio = slice_audio[s_idx:e_idx]
+                sub_dur = len(sub_audio) / float(sr)
+                if sub_dur < 0.20:
+                    continue
+
+                chunk_offset = c_start + (s_idx / float(sr))
+                chosen_lang = (
+                    _choose_chunk_language(model, sub_audio, sub_dur, default_language=language)
+                    if bilingual_gate
+                    else language
                 )
+                kwargs: dict[str, Any] = {
+                    "language": chosen_lang,
+                    "word_timestamps": True,
+                    "vad_filter": use_vad_filter,
+                    "beam_size": beam_size,
+                    "multilingual": False,
+                    "condition_on_previous_text": False,
+                    "repetition_penalty": float(whisper_cfg.get("repetition_penalty", 1.08)),
+                    "no_repeat_ngram_size": int(whisper_cfg.get("no_repeat_ngram_size", 3)),
+                }
+                if hotwords:
+                    kwargs["hotwords"] = hotwords
+
+                segs_iter, _ = model.transcribe(sub_audio, **kwargs)
+                for seg in segs_iter:
+                    words_list = [
+                        {
+                            "start": round(float(w.start) + chunk_offset, 3),
+                            "end": round(float(w.end) + chunk_offset, 3),
+                            "word": str(w.word),
+                            "probability": round(float(getattr(w, "probability", 1.0)), 3),
+                        }
+                        for w in (getattr(seg, "words", None) or [])
+                    ]
+                    clip_raw.append(
+                        {
+                            "start": round(float(seg.start) + chunk_offset, 3),
+                            "end": round(float(seg.end) + chunk_offset, 3),
+                            "text": str(seg.text).strip(),
+                            "words": words_list,
+                            "detected_language": chosen_lang,
+                        }
+                    )
             refined_segments.extend(split_segments_on_word_gaps(clip_raw, max_gap_seconds=0.40))
     finally:
         del model
         release_cuda_memory(logger=logger)
 
     return refined_segments
+
+
+def merge_refined_clip_segments(
+    base_segments: list[dict[str, Any]],
+    refined_segments: list[dict[str, Any]],
+    clips: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Replace segments inside successfully re-transcribed clip windows while keeping all others."""
+    if not refined_segments or not clips:
+        return list(base_segments)
+
+    covered_windows: list[tuple[float, float]] = []
+    for clip in clips:
+        c_s = float(clip["start_time"])
+        c_e = float(clip["end_time"])
+        has_refined = any(float(r["end"]) > c_s and float(r["start"]) < c_e for r in refined_segments)
+        if has_refined:
+            covered_windows.append((c_s, c_e))
+
+    if not covered_windows:
+        return list(base_segments)
+
+    kept_base = [
+        seg for seg in base_segments
+        if not any(float(seg["end"]) > w_s and float(seg["start"]) < w_e for w_s, w_e in covered_windows)
+    ]
+    merged = kept_base + list(refined_segments)
+    merged.sort(key=lambda s: float(s.get("start", 0.0)))
+    return merged
 
 
 def _max_db_in_window(

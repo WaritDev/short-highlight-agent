@@ -461,6 +461,170 @@ class TestStep2LlmCurator(unittest.TestCase):
             self.assertEqual(len(image_parts), 4)
             fake_client.unload_model.assert_called_once()
 
+    def test_verify_and_proofread_subtitles_two_step_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            cfg["ollama"]["subtitle_verification"] = {
+                "enabled": True,
+                "two_step": True,
+                "pass3a_temperature": 0.15,
+                "pass3b_temperature": 0.05,
+                "max_hook_chars": 26,
+                "max_length_expansion_ratio": 2.5,
+            }
+            run_dir = cfg["resolved_paths"]["workspace_dir"] / "run_p3"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            transcript_segments = [
+                {
+                    "start": 10.0,
+                    "end": 12.0,
+                    "text": "เปิดSTEEMแล้วโบร",
+                    "avg_prob": 0.45,
+                    "min_prob": 0.30,
+                    "low_confidence": True,
+                    "detected_language": "th",
+                    "words": [{"start": 10.0, "end": 12.0, "word": "เปิดSTEEMแล้วโบร", "probability": 0.30}],
+                },
+                {
+                    "start": 12.5,
+                    "end": 15.0,
+                    "text": "nice try bro",
+                    "avg_prob": 0.95,
+                    "min_prob": 0.92,
+                    "low_confidence": False,
+                    "detected_language": "en",
+                    "words": [{"start": 12.5, "end": 15.0, "word": "nice try bro", "probability": 0.95}],
+                },
+                {
+                    "start": 15.5,
+                    "end": 18.0,
+                    "text": "ฟลอว์เลสเลยนะ",
+                    "avg_prob": 0.91,
+                    "min_prob": 0.88,
+                    "low_confidence": False,
+                    "detected_language": "th",
+                    "words": [{"start": 15.5, "end": 18.0, "word": "ฟลอว์เลสเลยนะ", "probability": 0.91}],
+                },
+            ]
+            clips = [
+                {
+                    "clip_id": "clip_01",
+                    "viral_score": 8.9,
+                    "category": "intense_clutch",
+                    "start_time": 10.0,
+                    "end_time": 18.0,
+                    "hook_options": ["เมื่อเพื่อนเปิดสตรีม", "จังหวะนี้คือที่สุด!"],
+                    "caption_and_hashtags": "เล่นตึงจัด #Valorant",
+                    "edit_markers": [{"timestamp": 16.0, "type": "ZOOM_IN_120", "note": "หน้าเหวอ"}],
+                    "corrected_segments": [
+                        {"start": 10.0, "end": 12.0, "text": "เปิด STEEM แล้วโบร"},
+                        {"start": 12.5, "end": 15.0, "text": "nice try bro"},
+                        {"start": 15.5, "end": 18.0, "text": "ฟลอว์เลสเลยนะ"},
+                    ],
+                }
+            ]
+            step2_json = run_dir / "step2_output.json"
+            step2_json.write_text(json.dumps({"selected_clips": clips}, ensure_ascii=False), encoding="utf-8")
+
+            pass3a_resp = {
+                "repairs": [
+                    {"id": 0, "text": "เปิดSteamแล้วโบร"},
+                    {"id": 1, "text": "nice try bro"},
+                    {"id": 2, "text": "ฟลอว์เลสเลยนะ"},
+                ],
+                "hook_options": ["เมื่อเพื่อนเปิดสตรีม", "เปิด Steam ปุ๊บโหดปั๊บ 😂"],
+            }
+            pass3b_resp = {
+                "verified_lines": [
+                    {"id": 0, "text": "เปิด Steam แล้วโบร"},
+                    {"id": 1, "text": "nice try bro"},
+                    # Hallucinated huge expansion should be rejected in favor of Pass 3a's line
+                    {"id": 2, "text": "ฟลอว์เลสเลยนะ " + ("คำมั่วที่ถูกสร้างขึ้นมาเองยาวมากกก " * 5)},
+                ],
+                "hook_options": [
+                    "จังหวะนี้คือที่สุด!",
+                    "เปิด Steam ปุ๊บโหดปั๊บ 😂",
+                    "นี่คือพาดหัวที่ยาวเกินยี่สิบหกตัวอักษรแน่นอนครับ",
+                ],
+            }
+
+            fake_client = mock.Mock(spec=step2_llm_curator.OllamaClient)
+            fake_client.model = "gemma4:12b"
+            fake_client.chat_json.side_effect = [pass3a_resp, pass3b_resp]
+
+            with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                result = step2_llm_curator.refine_curated_clips_transcripts(
+                    config=cfg,
+                    clips=clips,
+                    refined_segments=transcript_segments,
+                    client=fake_client,
+                    run_dir=run_dir,
+                )
+
+            self.assertEqual(len(result), 1)
+            segs = result[0]["corrected_segments"]
+            # Strict 1-to-1 count & exact timestamps preserved
+            self.assertEqual(len(segs), 3)
+            self.assertEqual([(s["start"], s["end"]) for s in segs], [(10.0, 12.0), (12.5, 15.0), (15.5, 18.0)])
+            # Thai+English spacing & NFC normalization applied; hallucination rejected
+            self.assertEqual(segs[0]["text"], "เปิด Steam แล้วโบร")
+            self.assertEqual(segs[1]["text"], "nice try bro")
+            self.assertEqual(segs[2]["text"], "ฟลอว์เลสเลยนะ")
+            # Cliché hooks rejected and <= 26 chars enforced
+            self.assertEqual(result[0]["hook_options"][0], "เปิด Steam ปุ๊บโหดปั๊บ 😂")
+            self.assertTrue(all(len(h) <= 26 for h in result[0]["hook_options"]))
+            self.assertFalse(any(h.startswith("เมื่อ") or "จังหวะนี้คือที่สุด" in h for h in result[0]["hook_options"]))
+            # Verification metadata & persistence
+            meta = result[0]["subtitle_verification"]
+            self.assertTrue(meta["enabled"])
+            self.assertTrue(meta["two_step"])
+            self.assertEqual(meta["passes_run"], ["3a", "3b"])
+            self.assertEqual(meta["lines_total"], 3)
+            self.assertEqual(meta["lines_modified"], 1)
+            persisted = json.loads(step2_json.read_text(encoding="utf-8"))
+            self.assertEqual(persisted["selected_clips"][0]["corrected_segments"][0]["text"], "เปิด Steam แล้วโบร")
+            # Temperature forwarded to Pass 3a & Pass 3b + VRAM unloaded
+            self.assertEqual(fake_client.chat_json.call_args_list[0].kwargs["temperature"], 0.15)
+            self.assertEqual(fake_client.chat_json.call_args_list[1].kwargs["temperature"], 0.05)
+            fake_client.unload_model.assert_called_once()
+            release_mock.assert_called_once()
+
+    def test_verify_and_proofread_subtitles_disabled_and_error_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_test_config(Path(td))
+            clips = [
+                {
+                    "clip_id": "clip_01",
+                    "start_time": 10.0,
+                    "end_time": 15.0,
+                    "hook_options": ["ช็อตตึงจัด"],
+                    "corrected_segments": [{"start": 10.0, "end": 15.0, "text": "ตีป้อมเลย"}],
+                }
+            ]
+            t_segs = [{"start": 10.0, "end": 15.0, "text": "ตีป้อมเลย", "words": []}]
+
+            cfg["ollama"]["subtitle_verification"] = {"enabled": False}
+            fake_client = mock.Mock(spec=step2_llm_curator.OllamaClient)
+            out_disabled = step2_llm_curator.verify_and_proofread_subtitles(
+                cfg, clips, t_segs, client=fake_client
+            )
+            fake_client.chat_json.assert_not_called()
+            self.assertFalse(out_disabled[0]["subtitle_verification"]["enabled"])
+            self.assertEqual(out_disabled[0]["subtitle_verification"]["passes_run"], [])
+
+            cfg["ollama"]["subtitle_verification"] = {"enabled": True, "two_step": True}
+            fake_client.chat_json.side_effect = RuntimeError("Ollama offline")
+            with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                out_fallback = step2_llm_curator.verify_and_proofread_subtitles(
+                    cfg, clips, t_segs, client=fake_client
+                )
+            self.assertEqual(out_fallback[0]["corrected_segments"][0]["text"], "ตีป้อมเลย")
+            self.assertEqual(out_fallback[0]["subtitle_verification"]["passes_run"], [])
+            fake_client.unload_model.assert_called_once()
+            release_mock.assert_called_once()
+
     def test_filter_verified_clips_drops_low_score_junk(self) -> None:
         clips = [
             {"clip_id": "a", "viral_score": 8.5},
@@ -630,6 +794,119 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
             self.assertIn("h264_nvenc", calls[0])
             self.assertIn("libx264", calls[1])
             self.assertTrue(Path(step4_out["rendered_clips"][0]["mp4_path"]).exists())
+
+    def test_ass_animations_thai_english_wrapping_and_zoom_filtergraph(self) -> None:
+        # Mixed Thai+English normalization, visual width, and balanced 2-line ASS wrapping
+        mixed = step3_resolve_exporter._normalize_mixed_thai_english("เปิดSteamแล้วbro")
+        self.assertEqual(mixed, "เปิด Steam แล้ว bro")
+        self.assertTrue(step3_resolve_exporter._is_noise_thai_char("ะ"))
+        self.assertFalse(step3_resolve_exporter._is_noise_thai_char("ก็"))
+
+        subtitles = [
+            {
+                "start": 0.5,
+                "end": 2.4,
+                "text": "เปิด Steam แล้ว เล่น Valorant กัน bro วันนี้ตึงจัด",
+                "words": [
+                    {"start": 0.5, "end": 0.9, "text": "เปิด"},
+                    {"start": 0.9, "end": 1.3, "text": "Steam"},
+                    {"start": 1.3, "end": 1.7, "text": "แล้ว"},
+                    {"start": 1.7, "end": 2.0, "text": "เล่น"},
+                    {"start": 2.0, "end": 2.4, "text": "Valorant"},
+                ],
+            }
+        ]
+        ass_out = step3_resolve_exporter.generate_ass_content(
+            subtitles=subtitles,
+            render_cfg={
+                "font_name": "IBM Plex Sans Thai",
+                "subtitle_font_size": 66,
+                "subtitle_pop_animation": True,
+                "subtitle_highlight_color": "&H0038D4FF&",
+            },
+            resolve_cfg={"width": 1080, "height": 1920},
+            hook_title="เปิด Steam ปุ๊บตึงปั๊บ 🔥",
+            total_duration=5.0,
+        )
+        # Bold=0 and Spacing=0 keep IBM Plex Sans Thai combining marks clean
+        self.assertIn("Style: KaraokeWord,IBM Plex Sans Thai,66,&H00FFFFFF,&H0038D4FF,&H000D0D12,&HA8000000,0,0,0,0,100,100,0,0,1", ass_out)
+        # Uniform line-level pop-in on first sub-event and continuous offset on subsequent sub-events
+        self.assertIn(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)\t(85,160,\fscx100\fscy100)", ass_out)
+        self.assertIn(r"{\c&H0038D4FF&}Steam{\c&H00FFFFFF&}", ass_out)
+        self.assertIn(r"\N", ass_out)
+        self.assertIn("HookPillBg", ass_out)
+        self.assertIn("HookBanner", ass_out)
+
+        # Zoom windows for split_webcam vs gameplay_only
+        markers = [
+            {"timeline_time": 1.2, "label": "[ZOOM_IN]", "note": "หน้าเหวอตอนโดนยิง"},
+            {"timeline_time": 4.0, "label": "[ZOOM_IN]", "note": "คลัทช์ headshot"},
+        ]
+        gp_w, wc_w = step4_preview_render._collect_zoom_windows(
+            timeline_markers=markers,
+            mode="split_webcam",
+            total_duration=8.0,
+            render_cfg={"zoom_webcam_scale": 1.16, "zoom_gameplay_scale": 1.14, "zoom_companion_scale": 1.06},
+        )
+        self.assertEqual(len(gp_w), 2)
+        self.assertEqual(len(wc_w), 2)
+        self.assertAlmostEqual(wc_w[0][2], 0.16)
+        self.assertAlmostEqual(gp_w[0][2], 0.06)
+        self.assertAlmostEqual(gp_w[1][2], 0.14)
+        self.assertAlmostEqual(wc_w[1][2], 0.06)
+
+        gp_only_w, wc_only_w = step4_preview_render._collect_zoom_windows(
+            timeline_markers=markers,
+            mode="gameplay_only",
+            total_duration=8.0,
+            render_cfg={},
+        )
+        self.assertEqual(len(gp_only_w), 2)
+        self.assertEqual(wc_only_w, [])
+
+        # Dynamic punch-in filtergraph + divider + equalizer + teaser-end whoosh
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sfx_dir = tmp / "sfx"
+            sfx_dir.mkdir()
+            (sfx_dir / "boom.wav").write_bytes(b"RIFF")
+            (sfx_dir / "whoosh.wav").write_bytes(b"RIFF")
+            sfx_events = step4_preview_render.collect_sfx_events(
+                sfx_dir=sfx_dir,
+                timeline_markers=[{"timeline_time": 4.2, "label": "[SFX_HIT]", "note": "boom"}],
+                total_duration=8.0,
+                teaser_end=1.8,
+            )
+            self.assertEqual(len(sfx_events), 2)
+            self.assertEqual(sfx_events[0][1].name, "whoosh.wav")
+            self.assertAlmostEqual(sfx_events[0][0], 1.8)
+
+            fg = step4_preview_render.build_ffmpeg_filtergraph(
+                timeline_segments=[
+                    {"source_start": 10.0, "source_end": 11.8, "duration": 1.8, "timeline_start": 0.0, "timeline_end": 1.8, "is_teaser": True},
+                    {"source_start": 12.0, "source_end": 18.2, "duration": 6.2, "timeline_start": 1.8, "timeline_end": 8.0, "is_teaser": False},
+                ],
+                media_info={"mic_audio_order": 1, "game_audio_order": None},
+                obs_layout={
+                    "mode": "split_webcam",
+                    "gameplay_crop": {"x": 260, "y": 0, "w": 1080, "h": 1080},
+                    "webcam_crop": {"x": 1350, "y": 760, "w": 560, "h": 315},
+                    "split_top_height": 1260,
+                    "split_bottom_height": 660,
+                },
+                resolve_cfg={"width": 1080, "height": 1920, "fps": 60},
+                audio_cfg={"game_mix_volume": 0.35},
+                render_cfg={"zoom_enabled": True},
+                total_duration=8.0,
+                has_bgm=True,
+                sfx_events=sfx_events,
+                timeline_markers=markers,
+            )
+            self.assertIn("eval=frame:flags=bicubic", fg)
+            self.assertIn("cos(PI*min(clip(", fg)
+            self.assertIn("drawbox=x=0:y=1258:w=1080:h=4", fg)
+            self.assertIn("equalizer=f=3200", fg)
+            self.assertIn("highpass=f=120", fg)
 
 
 class TestMainPipelineAndCleanup(unittest.TestCase):
@@ -805,12 +1082,16 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
             try:
                 with mock.patch("main_pipeline.run_step1", return_value=fake_step1):
                     with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
-                        with mock.patch("step4_preview_render.run_command", side_effect=fake_render):
-                            with mock.patch.dict(sys.modules, {"requests": fake_requests}):
-                                exit_code = main_pipeline.run_pipeline(
-                                    config_path=cfg_path,
-                                    skip_lock_check=True,
-                                )
+                        with mock.patch(
+                            "main_pipeline.verify_and_proofread_subtitles",
+                            side_effect=lambda **kw: kw["clips"],
+                        ) as verify_mock:
+                            with mock.patch("step4_preview_render.run_command", side_effect=fake_render):
+                                with mock.patch.dict(sys.modules, {"requests": fake_requests}):
+                                    exit_code = main_pipeline.run_pipeline(
+                                        config_path=cfg_path,
+                                        skip_lock_check=True,
+                                    )
             finally:
                 mp_logger = logging.getLogger("main_pipeline")
                 for handler in list(mp_logger.handlers):
@@ -818,6 +1099,7 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
                     mp_logger.removeHandler(handler)
 
             self.assertEqual(exit_code, 0)
+            verify_mock.assert_called_once()
             history = pipeline_utils.load_history(cfg["resolved_paths"]["history_file"])
             self.assertTrue(pipeline_utils.is_video_processed(history, raw_vid))
             # Verify Telegram sendMessage + sendVideo were both called with explicit 9:16 dimensions
@@ -846,6 +1128,34 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
         self.assertAlmostEqual(split[0]["end"], 10.3)
         self.assertEqual(split[1]["text"], "โหดจัด")
         self.assertAlmostEqual(split[1]["start"], 14.5)
+        self.assertIn("avg_prob", split[0])
+        self.assertIn("low_confidence", split[0])
+
+        # Repetitive filler collapse + stray 'ะ' artifact filtering
+        self.assertEqual(step1_audio_transcribe._sanitize_segment_text("ฮะ ฮะ ฮะ ฮะ ฮะ ฮะ"), "ฮะ ฮะ ฮะ")
+        self.assertTrue(step1_audio_transcribe._is_artifact_only_text("ะ"))
+
+        # Constrained th/en language gate
+        fake_en_model = types.SimpleNamespace(
+            detect_language=lambda audio: ("en", 0.92, [("en", 0.92), ("th", 0.03), ("fr", 0.02)])
+        )
+        fake_mixed_model = types.SimpleNamespace(
+            detect_language=lambda audio: ("en", 0.55, [("en", 0.55), ("th", 0.30)])
+        )
+        self.assertEqual(step1_audio_transcribe._choose_chunk_language(fake_en_model, None, 1.2, "th"), "en")
+        self.assertEqual(step1_audio_transcribe._choose_chunk_language(fake_mixed_model, None, 1.2, "th"), "th")
+
+        # Merge refined clip segments without dropping non-clip segments
+        base = [
+            {"start": 2.0, "end": 5.0, "text": "intro"},
+            {"start": 10.0, "end": 15.0, "text": "old clip line"},
+            {"start": 50.0, "end": 55.0, "text": "later"},
+        ]
+        refined = [{"start": 10.2, "end": 14.8, "text": "refined clip line"}]
+        merged = step1_audio_transcribe.merge_refined_clip_segments(
+            base, refined, [{"start_time": 10.0, "end_time": 20.0}]
+        )
+        self.assertEqual([m["text"] for m in merged], ["intro", "refined clip line", "later"])
 
         with tempfile.TemporaryDirectory() as td:
             bgm_root = Path(td)
