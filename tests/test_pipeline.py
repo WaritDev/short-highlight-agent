@@ -17,6 +17,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import feedback_memory
+import layout_detector
 import main_pipeline
 import pipeline_utils
 import step1_audio_transcribe
@@ -1167,6 +1169,191 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
             c_track.write_bytes(b"MP3")
             self.assertEqual(step4_preview_render.select_bgm_track(bgm_root, "funny_fail", "clip_01"), f_track)
             self.assertEqual(step4_preview_render.select_bgm_track(bgm_root, "intense_clutch", "clip_01"), c_track)
+
+
+class TestV4SelfImprovingUpgrades(unittest.TestCase):
+    def test_layout_detector_non_overlapping_and_camera_off_fallback(self) -> None:
+        # Top-left webcam -> gameplay shifts right cleanly while keeping crosshair (960) inside
+        gp_left = layout_detector.compute_non_overlapping_gameplay_crop(
+            {"x": 80, "y": 120, "w": 450, "h": 252}, src_w=1920, src_h=1080
+        )
+        self.assertGreaterEqual(gp_left["x"], 538)
+        self.assertLessEqual(gp_left["x"], 658)
+        self.assertLess(gp_left["x"], 960)
+        self.assertGreater(gp_left["x"] + gp_left["w"], 960)
+
+        # Bottom-right webcam -> gameplay shifts left before webcam
+        gp_right = layout_detector.compute_non_overlapping_gameplay_crop(
+            {"x": 1350, "y": 760, "w": 560, "h": 315}, src_w=1920, src_h=1080
+        )
+        self.assertLessEqual(gp_right["x"], 262)
+
+        # Solid black frames without faces -> graceful fallback to gameplay_only
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            blank = np.zeros((360, 640, 3), dtype=np.uint8)
+            frame_paths = []
+            for i in range(4):
+                p = tmp / f"blank_{i}.jpg"
+                cv2.imwrite(str(p), blank)
+                frame_paths.append(p)
+            layout = layout_detector.detect_obs_layout_from_frames(
+                frame_paths, src_w=1920, src_h=1080, base_obs_layout={"mode": "auto"}
+            )
+            self.assertEqual(layout["mode"], "gameplay_only")
+
+    def test_gibberish_filter_and_noise_floored_spikes(self) -> None:
+        self.assertTrue(step1_audio_transcribe._is_gibberish_transcript("ฌ ฏ ภ ษ ฤ ฏ ฮ"))
+        self.assertFalse(step1_audio_transcribe._is_gibberish_transcript("เฮ้ย กูแคมป์มิดไว้เพื่อน!"))
+        self.assertTrue(
+            step1_audio_transcribe._should_isolate_vocals({"vocal_isolation": "auto"}, {"game_audio_order": None})
+        )
+        self.assertFalse(
+            step1_audio_transcribe._should_isolate_vocals(
+                {"vocal_isolation": "auto"}, {"mic_audio_order": 1, "game_audio_order": 2}
+            )
+        )
+
+        # Silent frames before a burst must NOT inflate prominence to +120 dB
+        import wave
+        import numpy as np  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = Path(td) / "gap_spike.wav"
+            sr = 16000
+            rng = np.random.default_rng(7)
+            samples = (0.004 * rng.standard_normal(sr * 10)).astype(np.float32)
+            samples[0 : 2 * sr] = 0.0  # pure digital silence before burst
+            t_arr = np.arange(sr // 2) / float(sr)
+            # Moderate speech-band sine wave (1kHz) burst at 4.0..4.5s
+            samples[4 * sr : 4 * sr + (sr // 2)] = 0.25 * np.sin(2.0 * np.pi * 1000.0 * t_arr)
+            pcm = (samples * 32767.0).astype(np.int16)
+            with wave.open(str(wav_p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(pcm.tobytes())
+
+            res = step1_audio_transcribe.detect_audio_spikes(wav_p, window_seconds=0.5, prominence_db=8.0)
+            self.assertGreaterEqual(len(res["spikes"]), 1)
+            self.assertLessEqual(res["spikes"][0]["prominence"], 45.0)
+            self.assertGreater(res["spikes"][0]["speech_band_ratio"], 0.7)
+
+        # Candidate selector discards empty / gibberish-only windows
+        segs = [
+            {"start": 5.0, "end": 7.0, "text": "ฌ ฏ ภ ษ ฤ ฏ ฮ"},
+            {"start": 60.0, "end": 65.0, "text": "โคตรตึง 1v4 ช็อตนี้ได้จัดเลยเพื่อน"},
+        ]
+        cands = step1_audio_transcribe.build_candidate_windows(
+            segs,
+            {"baseline_db": -35.0, "window_seconds": 0.5, "db_series": [], "spikes": [{"time": 6.0, "prominence": 15.0}]},
+            video_duration=90.0,
+            min_candidates=1,
+            max_candidates=5,
+        )
+        self.assertTrue(all("ฌ" not in c["transcript_text"] for c in cands))
+        self.assertTrue(any("1v4" in c["transcript_text"] for c in cands))
+
+    def test_scene_type_menu_cap_and_contact_sheet(self) -> None:
+        menu_clip = step2_llm_curator._normalize_clip(
+            {
+                "clip_id": "clip_01",
+                "viral_score": 9.1,
+                "category": "chat_banter",
+                "scene_type": "agent_select_or_menu",
+                "start_time": 10.0,
+                "end_time": 40.0,
+                "hook_options": ["ทดสอบ"],
+            },
+            idx=1,
+            video_duration=100.0,
+            transcript_segments=[],
+            spikes=[],
+        )
+        self.assertIsNotNone(menu_clip)
+        self.assertLessEqual(menu_clip["viral_score"], 4.6)
+
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            kfs = []
+            for i in range(6):
+                kp = tmp / f"kf_{i}.jpg"
+                cv2.imwrite(str(kp), np.full((180, 320, 3), 40 + i * 25, dtype=np.uint8))
+                kfs.append({"percentage": i * 0.2, "timestamp": 10.0 + i * 4.0, "path": str(kp)})
+            sheet = step2_llm_curator.build_contact_sheet_image(kfs, tmp / "sheet.jpg")
+            self.assertIsNotNone(sheet)
+            self.assertTrue(sheet.exists())
+
+    def test_feedback_memory_sync_and_learning_context(self) -> None:
+        markup = json.loads(feedback_memory.build_clip_feedback_markup("20261217_023003", "clip_01"))
+        for row in markup["inline_keyboard"]:
+            for btn in row:
+                self.assertLessEqual(len(btn["callback_data"].encode("utf-8")), 64)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            feedback_memory.record_delivered_clip(
+                root / "delivered_clips.jsonl",
+                run_id="20261217_023003",
+                clip={
+                    "clip_id": "clip_01",
+                    "category": "intense_clutch",
+                    "scene_type": "clutch_or_kill",
+                    "viral_score": 8.9,
+                    "hook_options": ["1v4 โคตรเดือด"],
+                    "duration": 32.0,
+                },
+                telegram_message_id=777,
+            )
+            fake_updates = {
+                "ok": True,
+                "result": [
+                    {
+                        "update_id": 501,
+                        "callback_query": {
+                            "id": "cb_1",
+                            "message": {"message_id": 777, "chat": {"id": "12345"}},
+                            "data": "fb:like:20261217_023003:clip_01",
+                        },
+                    },
+                    {
+                        "update_id": 502,
+                        "message": {
+                            "message_id": 778,
+                            "chat": {"id": "12345"},
+                            "reply_to_message": {"message_id": 777},
+                            "text": "แก้คำ: แคมป์มิด (camp mid), ฟลอว์เลส",
+                        },
+                    },
+                ],
+            }
+            fake_req = types.SimpleNamespace(
+                get=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock(), json=lambda: fake_updates)),
+                post=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock())),
+            )
+            with mock.patch.dict(sys.modules, {"requests": fake_req}):
+                stats = feedback_memory.sync_telegram_feedback(
+                    {"enabled": True, "bot_token": "tok", "chat_id": "12345"},
+                    data_root=root,
+                )
+            self.assertEqual(stats["synced"], 2)
+            self.assertEqual(stats["glossary_added"], 2)
+            self.assertIn("แคมป์มิด (camp mid)", feedback_memory.load_personal_glossary(root))
+
+            # Add one more 'like' to trigger category bias computation
+            feedback_memory._append_jsonl(
+                root / "feedback_memory.jsonl",
+                {"category": "intense_clutch", "verdict": "like", "hook": "ช็อตสอง", "scene_type": "clutch_or_kill"},
+            )
+            ctx = feedback_memory.build_feedback_prompt_context(root)
+            self.assertIn("1v4 โคตรเดือด", ctx)
+            self.assertIn("intense_clutch", ctx)
 
 
 if __name__ == "__main__":

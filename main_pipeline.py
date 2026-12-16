@@ -21,6 +21,12 @@ import time
 from pathlib import Path
 from typing import Any
 
+from feedback_memory import (
+    build_clip_feedback_markup,
+    load_personal_glossary,
+    record_delivered_clip,
+    sync_telegram_feedback,
+)
 from pipeline_utils import (
     format_hms,
     is_video_processed,
@@ -116,6 +122,8 @@ def send_telegram_delivery(
     media_info: dict[str, Any],
     clips: list[dict[str, Any]],
     resolve_cfg: dict[str, Any] | None = None,
+    run_id: str = "",
+    data_root: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> bool:
     """Send the morning summary report and rendered 9:16 MP4 previews to Telegram."""
@@ -178,24 +186,36 @@ def send_telegram_delivery(
             clip_duration = max(1, int(round(float(clip.get("duration", 0)))))
             hook_preview = (clip.get("hook_options") or [""])[0]
             caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
+            video_data: dict[str, Any] = {
+                "chat_id": chat_id,
+                "caption": caption,
+                "width": video_width,
+                "height": video_height,
+                "duration": clip_duration,
+                "supports_streaming": "true",
+            }
+            if run_id:
+                video_data["reply_markup"] = build_clip_feedback_markup(run_id, str(clip.get("clip_id", "clip_01")))
+            sent_msg_id: int | None = None
             for attempt in range(3):
                 try:
                     with mp4_path.open("rb") as fh:
                         resp = requests.post(
                             f"{api_base}/sendVideo",
-                            data={
-                                "chat_id": chat_id,
-                                "caption": caption,
-                                "width": video_width,
-                                "height": video_height,
-                                "duration": clip_duration,
-                                "supports_streaming": "true",
-                            },
+                            data=video_data,
                             files={"video": (mp4_path.name, fh, "video/mp4")},
                             headers={"Connection": "close"},
                             timeout=120,
                         )
                         resp.raise_for_status()
+                        try:
+                            parsed = resp.json()
+                            if isinstance(parsed, dict):
+                                raw_mid = (parsed.get("result") or {}).get("message_id")
+                                if isinstance(raw_mid, int):
+                                    sent_msg_id = raw_mid
+                        except Exception:
+                            pass
                     break
                 except Exception as exc:
                     if attempt < 2:
@@ -203,6 +223,17 @@ def send_telegram_delivery(
                             logger.warning("Retrying Telegram sendVideo for %s after error: %s", mp4_path.name, exc)
                     else:
                         raise
+
+            if data_root is not None and run_id:
+                try:
+                    record_delivered_clip(
+                        delivered_path=data_root / "delivered_clips.jsonl",
+                        run_id=run_id,
+                        clip=clip,
+                        telegram_message_id=sent_msg_id,
+                    )
+                except Exception:
+                    pass
 
     if logger:
         logger.info("Telegram delivery completed for %d clips.", len(clips))
@@ -300,8 +331,18 @@ def run_pipeline(
 
     run_id = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     run_dir = workspace_root / run_id
+    data_root = history_path.parent
 
     logger.info("=== Starting Viral Stream Highlight Pipeline (run_id=%s) ===", run_id)
+
+    # Sync any Telegram morning feedback / glossary replies from prior runs before curating
+    if not skip_telegram and not dry_run:
+        with _force_ipv4_for_telegram():
+            sync_telegram_feedback(
+                telegram_cfg=config.get("telegram", {}),
+                data_root=data_root,
+                logger=logger,
+            )
 
     # Step 1: Audio extraction, dB spikes, Whisper transcription + VRAM cleanup
     step1_data = run_step1(
@@ -344,11 +385,19 @@ def run_pipeline(
             and Path(mic_wav_str).exists()
         ):
             try:
+                verify_cfg = (config.get("ollama") or {}).get("subtitle_verification") or {}
+                meta_skip = {"obs", "ai", "tiktok", "youtube", "twitch", "discord", "steam"}
+                context_terms = [
+                    t for t in (list(verify_cfg.get("custom_glossary") or []) + load_personal_glossary(data_root))
+                    if str(t).strip().lower() not in meta_skip
+                ]
                 refined_segs = retranscribe_clip_windows(
                     wav_path=Path(mic_wav_str),
                     clips=selected_clips,
                     whisper_cfg=whisper_cfg,
                     logger=logger,
+                    media_info=step1_data.get("media_info"),
+                    context_terms=context_terms,
                 )
                 if refined_segs:
                     step1_data["transcript_segments"] = merge_refined_clip_segments(
@@ -420,6 +469,8 @@ def run_pipeline(
                 media_info=step1_data["media_info"],
                 clips=clips_for_report,
                 resolve_cfg=config.get("resolve_export", {}),
+                run_id=run_id,
+                data_root=data_root,
                 logger=logger,
             )
         except Exception as exc:

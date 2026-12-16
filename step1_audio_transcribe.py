@@ -28,13 +28,12 @@ from pipeline_utils import (
 
 _HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
 
-# Concise natural Thai+English gaming prompt (avoids meta-phrases that Whisper echoes on silence)
+# Concise natural Thai+English gaming prompt (strictly spoken callouts; avoid platform meta-words)
 _DEFAULT_BILINGUAL_INITIAL_PROMPT = (
-    "เออ bro, nice try, clutch, spike, eco, mid, Steam, Twitch, YouTube, TikTok, Discord, Valorant."
+    "เออ bro, nice try, clutch, spike, eco, mid, push, peek, low, flawless, GG, เอาดิ, สวยเพื่อน."
 )
 _DEFAULT_GAMING_HOTWORDS = (
-    "Valorant Steam Twitch YouTube TikTok Discord OBS AI highlight bro clutch spike "
-    "eco mid push peek open low flawless GG nice try"
+    "Valorant bro clutch spike eco mid push peek open low flawless GG nice try แคมป์ อัลติ ชุบ สวย"
 )
 # Detect stray non-Thai/non-English scripts (Japanese, CJK, Hangul, Cyrillic, Arabic, Latin diacritics)
 _FOREIGN_SCRIPT_RE = re.compile(
@@ -397,9 +396,9 @@ def detect_audio_spikes(
     min_distance_seconds: float = 8.0,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Analyze mic_clean.wav with numpy/scipy to detect dB spikes (laughter, screaming, hype)."""
+    """Analyze mic_clean.wav with numpy/scipy to detect speech-weighted dB spikes."""
     import numpy as np  # type: ignore
-    from scipy.signal import find_peaks  # type: ignore
+    from scipy.signal import butter, find_peaks, sosfilt  # type: ignore
 
     sample_rate, audio = _read_wav_mono_float32(wav_path)
     if audio.size == 0:
@@ -416,13 +415,30 @@ def detect_audio_spikes(
     rms = np.sqrt(np.mean(blocks**2, axis=1))
     db_series = 20.0 * np.log10(np.maximum(rms, 1e-7))
 
+    # Compute speech-band energy ratio (300-3400 Hz) per window to separate human voice from sub-bass booms
+    speech_ratios = np.ones(len(blocks), dtype=np.float32)
+    try:
+        if sample_rate >= 8000 and usable_len >= sample_rate:
+            nyq = 0.5 * sample_rate
+            sos = butter(4, [300.0 / nyq, min(3400.0, nyq * 0.95) / nyq], btype="bandpass", output="sos")
+            band = sosfilt(sos, audio[:usable_len]).reshape(-1, window_samples)
+            band_rms = np.sqrt(np.mean(band**2, axis=1))
+            speech_ratios = np.clip(band_rms / np.maximum(rms, 1e-6), 0.0, 1.0)
+    except Exception:
+        pass
+
     active_mask = db_series > -70.0
     baseline_db = float(np.median(db_series[active_mask])) if np.any(active_mask) else float(np.median(db_series))
 
+    # Floor silent gaps so find_peaks prominence cannot spike to +120 dB next to dead digital silence
+    noise_floor = max(baseline_db - 14.0, -58.0)
+    floored_db = np.maximum(db_series, noise_floor)
+    effective_base = max(baseline_db, -44.0)
+
     distance_bins = max(1, int(round(min_distance_seconds / window_seconds)))
-    min_height = baseline_db + (prominence_db * 0.55)
+    min_height = max(effective_base + (prominence_db * 0.55), -38.0)
     peak_indices, props = find_peaks(
-        db_series,
+        floored_db,
         prominence=prominence_db,
         distance=distance_bins,
         height=min_height,
@@ -432,13 +448,14 @@ def detect_audio_spikes(
     prominences = props.get("prominences", [])
     for idx, peak_idx in enumerate(peak_indices):
         peak_db = float(db_series[peak_idx])
-        prom = float(prominences[idx]) if idx < len(prominences) else max(0.0, peak_db - baseline_db)
+        prom = float(prominences[idx]) if idx < len(prominences) else max(0.0, peak_db - effective_base)
         spikes.append(
             {
                 "time": round(float(peak_idx) * window_seconds + (window_seconds / 2.0), 3),
                 "db": round(peak_db, 2),
-                "prominence": round(prom, 2),
+                "prominence": round(min(prom, 45.0), 2),
                 "relative_db": round(peak_db - baseline_db, 2),
+                "speech_band_ratio": round(float(speech_ratios[peak_idx]), 3),
             }
         )
 
@@ -587,10 +604,52 @@ def _is_whisper_model_cached(model_size: str) -> bool:
     hub_dir = Path.home() / ".cache" / "huggingface" / "hub"
     if not hub_dir.is_dir():
         return False
+    if "/" in model_size:
+        hf_folder = hub_dir / f"models--{model_size.replace('/', '--')}"
+        if hf_folder.is_dir():
+            return any(hf_folder.iterdir())
     target_suffix = f"faster-whisper-{model_size}".lower()
     for entry in hub_dir.iterdir():
         if entry.is_dir() and entry.name.lower().endswith(target_suffix):
             return any(entry.iterdir())
+    return False
+
+
+_RARE_CONSONANT_SOUP_RE = re.compile(r"^[ก-ฮฌฎฏฐฑฒณดตถทธบปผฝพฟภมยรลวศษสหฬอฮ]{1,2}$")
+_WHISPER_OUTRO_HALLUCINATIONS = (
+    "thank you for watching",
+    "thanks for watching",
+    "see you in the next video",
+    "subscribe to my channel",
+    "please subscribe",
+    "subtitles by",
+    "ขอบคุณที่รับชม",
+    "ฝากกดติดตาม",
+    "สวัสดีครับ ขอบคุณทุกคน",
+)
+
+
+def _is_gibberish_transcript(text: str) -> bool:
+    """Detect Whisper Thai consonant-soup or YouTube outro hallucinations over non-speech noise."""
+    cleaned = _sanitize_segment_text(text)
+    if _is_artifact_only_text(cleaned):
+        return True
+    if _FOREIGN_SCRIPT_RE.search(cleaned):
+        return True
+    low = cleaned.lower().strip(" .!?,")
+    if any(phrase in low for phrase in _WHISPER_OUTRO_HALLUCINATIONS):
+        return True
+    if low in {"thank you", "thank you.", "you", "bye", "bye."}:
+        return True
+    tokens = [t for t in cleaned.split() if t]
+    if len(tokens) >= 3:
+        single_char_count = sum(1 for t in tokens if _RARE_CONSONANT_SOUP_RE.match(t))
+        if single_char_count / float(len(tokens)) >= 0.65:
+            return True
+    rare_chars = sum(1 for ch in cleaned if ch in "ฌฎฏฐฑฒณษศฬฤ")
+    non_space = max(1, len(cleaned.replace(" ", "")))
+    if non_space >= 4 and (rare_chars / float(non_space)) >= 0.45:
+        return True
     return False
 
 
@@ -700,8 +759,8 @@ def _choose_chunk_language(
     duration_seconds: float,
     default_language: str = "th",
 ) -> str:
-    """Constrained Thai vs English gate on a VAD speech chunk (prevents 99-lang misdetection)."""
-    if default_language != "th" or duration_seconds < 0.32:
+    """Constrained Thai vs English gate on a VAD speech chunk (prevents spurious EN switches)."""
+    if default_language != "th" or duration_seconds < 0.70:
         return default_language
     detect_fn = getattr(model, "detect_language", None)
     if not callable(detect_fn):
@@ -714,7 +773,7 @@ def _choose_chunk_language(
 
     p_th = prob_map.get("th", 0.0)
     p_en = prob_map.get("en", 0.0)
-    if p_en >= 0.68 and p_en > p_th * 2.5 and p_th <= 0.12:
+    if p_en >= 0.85 and p_en > p_th * 4.0 and p_th <= 0.05:
         return "en"
     return "th"
 
@@ -757,18 +816,16 @@ def transcribe_audio_with_whisper(
                 audio_input = wav_audio
         transcribe_kwargs: dict[str, Any] = {
             "language": language,
+            "task": "transcribe",
             "word_timestamps": word_timestamps,
             "vad_filter": vad_filter,
             "beam_size": beam_size,
+            "condition_on_previous_text": bool(whisper_cfg.get("condition_on_previous_text", False)),
             "repetition_penalty": float(whisper_cfg.get("repetition_penalty", 1.08)),
             "no_repeat_ngram_size": int(whisper_cfg.get("no_repeat_ngram_size", 3)),
         }
         if "multilingual" in whisper_cfg:
             transcribe_kwargs["multilingual"] = multilingual
-        if "condition_on_previous_text" in whisper_cfg:
-            transcribe_kwargs["condition_on_previous_text"] = bool(
-                whisper_cfg["condition_on_previous_text"]
-            )
         if whisper_cfg.get("compression_ratio_threshold") is not None:
             transcribe_kwargs["compression_ratio_threshold"] = float(
                 whisper_cfg["compression_ratio_threshold"]
@@ -846,16 +903,146 @@ def _resolve_precision_model(whisper_cfg: dict[str, Any]) -> str | None:
     return fallback or None
 
 
+def _should_isolate_vocals(whisper_cfg: dict[str, Any], media_info: dict[str, Any] | None) -> bool:
+    mode = str(whisper_cfg.get("vocal_isolation", "auto")).strip().lower()
+    if mode in {"off", "false", "0", "none", "disabled"}:
+        return False
+    if mode in {"always", "on", "true", "1"}:
+        return True
+    # "auto": isolate vocals when OBS gave us single-mix audio (no isolated game track)
+    if media_info is None:
+        return True
+    mic_ord = media_info.get("mic_audio_order")
+    game_ord = media_info.get("game_audio_order")
+    return game_ord is None or game_ord == mic_ord
+
+
+def isolate_vocals_demucs(
+    wav_audio: Any,
+    sample_rate: int,
+    clips: list[dict[str, Any]],
+    device: str = "cuda",
+    model_name: str = "htdemucs",
+    logger: logging.Logger | None = None,
+) -> dict[int, Any]:
+    """Extract clean normalized speech stems for selected clip windows via Demucs, then free VRAM."""
+    if not clips or sample_rate <= 0:
+        return {}
+    try:
+        from math import gcd
+        import numpy as np  # type: ignore
+        import scipy.signal as sps  # type: ignore
+        import torch  # type: ignore
+        import demucs.api  # type: ignore
+    except Exception as exc:
+        if logger:
+            logger.warning("Demucs vocal isolation unavailable (%s); using raw mic audio.", exc)
+        return {}
+
+    if logger:
+        logger.info("Running Demucs (%s) vocal isolation on %d clips (removing gunshots/SFX)...", model_name, len(clips))
+
+    sep = None
+    isolated: dict[int, Any] = {}
+    try:
+        eff_device = "cuda" if (device == "cuda" and torch.cuda.is_available()) else "cpu"
+        sep = demucs.api.Separator(model=model_name, device=eff_device)
+        g = gcd(sample_rate, sep.samplerate)
+        up = sep.samplerate // g
+        down = sample_rate // g
+
+        # Gentle 90Hz highpass suppresses explosive sub-bass rumble on separated vocals
+        nyq = 0.5 * sample_rate
+        hp_sos = sps.butter(2, 90.0 / nyq, btype="highpass", output="sos") if sample_rate >= 8000 else None
+
+        for idx, clip in enumerate(clips):
+            c_start = max(0.0, float(clip["start_time"]))
+            c_end = float(clip["end_time"])
+            i0 = max(0, int(c_start * sample_rate))
+            i1 = min(len(wav_audio), int(c_end * sample_rate))
+            if i1 <= i0 + int(sample_rate * 0.3):
+                continue
+
+            raw_slice = wav_audio[i0:i1].astype(np.float32)
+            up_mono = sps.resample_poly(raw_slice, up, down).astype(np.float32)
+            stereo = torch.from_numpy(np.stack([up_mono, up_mono], axis=0))
+            _, stems = sep.separate_tensor(stereo)
+            vocals_up = stems["vocals"].mean(dim=0).cpu().numpy()
+            vocals_sr = sps.resample_poly(vocals_up, down, up).astype(np.float32)
+            if hp_sos is not None:
+                vocals_sr = sps.sosfilt(hp_sos, vocals_sr).astype(np.float32)
+
+            peak = float(np.max(np.abs(vocals_sr))) if vocals_sr.size else 0.0
+            if peak > 1e-4:
+                gain = min(8.0, 0.78 / peak)
+                vocals_sr = np.clip(vocals_sr * gain, -1.0, 1.0).astype(np.float32)
+            isolated[idx] = vocals_sr
+    except Exception as exc:
+        if logger:
+            logger.warning("Demucs vocal separation failed (%s); falling back cleanly.", exc)
+        return {}
+    finally:
+        if sep is not None:
+            del sep
+        release_cuda_memory(logger=logger)
+
+    return isolated
+
+
+def _build_clip_initial_prompt(
+    clip: dict[str, Any],
+    context_terms: list[str] | None,
+) -> str:
+    """Build a short Thai+English gaming prompt tuned to the current clip's visual context."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    raw_pool = list(context_terms or []) + [
+        str(clip.get("category", "")).replace("_", " "),
+        str(clip.get("scene_type", "")).replace("_", " "),
+    ]
+    for h in re.findall(r"[A-Za-z0-9\u0E00-\u0E7F]{2,}", str(clip.get("caption_and_hashtags", ""))):
+        raw_pool.append(h)
+
+    for tok in raw_pool:
+        clean = str(tok).strip()
+        low = clean.lower()
+        if clean and low not in seen and len(clean) <= 30:
+            seen.add(low)
+            terms.append(clean)
+        if len(terms) >= 12:
+            break
+
+    hint_tail = (", ".join(terms) + ".") if terms else ""
+    return f"{_DEFAULT_BILINGUAL_INITIAL_PROMPT} {hint_tail}".strip()
+
+
 def retranscribe_clip_windows(
     wav_path: Path,
     clips: list[dict[str, Any]],
     whisper_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
+    media_info: dict[str, Any] | None = None,
+    context_terms: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run VAD-chunked bilingual Thai/English Whisper pass ONLY on the final 2-5 selected clips."""
+    """Run vocal-isolated, VAD-chunked bilingual Thai/English Whisper ONLY on final selected clips."""
     precision_model = _resolve_precision_model(whisper_cfg)
     if not precision_model or not wav_path.exists() or not clips:
         return []
+
+    sr, wav_audio = _read_wav_mono_float32(wav_path)
+    if sr <= 0 or wav_audio.size == 0:
+        return []
+
+    isolated_slices: dict[int, Any] = {}
+    if _should_isolate_vocals(whisper_cfg, media_info):
+        isolated_slices = isolate_vocals_demucs(
+            wav_audio=wav_audio,
+            sample_rate=sr,
+            clips=clips,
+            device=str(whisper_cfg.get("device", "cuda")),
+            model_name=str(whisper_cfg.get("demucs_model", "htdemucs")),
+            logger=logger,
+        )
 
     _register_windows_cuda_dll_dirs()
     from faster_whisper import WhisperModel  # type: ignore
@@ -866,23 +1053,25 @@ def retranscribe_clip_windows(
         VadOptions = None  # type: ignore
         get_speech_timestamps = None  # type: ignore
 
-    sr, wav_audio = _read_wav_mono_float32(wav_path)
-    if sr <= 0 or wav_audio.size == 0:
-        return []
-
     device = str(whisper_cfg.get("device", "cuda"))
     compute_type = str(whisper_cfg.get("compute_type", "float16"))
     language = str(whisper_cfg.get("language", "th"))
     bilingual_gate = bool(whisper_cfg.get("precision_multilingual", True)) and language == "th"
     beam_size = int(whisper_cfg.get("precision_beam_size", 5))
     explicit_hotwords = str(whisper_cfg.get("hotwords") or "").strip()
-    hotwords = explicit_hotwords or ("" if _is_turbo_model(precision_model) else _DEFAULT_GAMING_HOTWORDS)
+    extra_ctx = " ".join(str(t).strip() for t in (context_terms or [])[:15] if str(t).strip())
+    if _is_turbo_model(precision_model):
+        hotwords = explicit_hotwords
+    else:
+        hotwords = " ".join(p for p in (explicit_hotwords or _DEFAULT_GAMING_HOTWORDS, extra_ctx) if p).strip()
 
     if logger:
         logger.info(
-            "Running high-precision Whisper (%s, bilingual_gate=%s) on %d selected clips...",
+            "Running high-precision Whisper (%s, bilingual_gate=%s, vocal_isolated=%d/%d) on %d selected clips...",
             precision_model,
             bilingual_gate,
+            len(isolated_slices),
+            len(clips),
             len(clips),
         )
 
@@ -890,11 +1079,11 @@ def retranscribe_clip_windows(
     refined_segments: list[dict[str, Any]] = []
     try:
         vad_opts = (
-            VadOptions(min_silence_duration_ms=450, speech_pad_ms=200, threshold=0.35)
+            VadOptions(min_silence_duration_ms=420, speech_pad_ms=200, threshold=0.35)
             if VadOptions is not None
             else None
         )
-        for clip in clips:
+        for clip_idx, clip in enumerate(clips):
             c_start = max(0.0, float(clip["start_time"]))
             c_end = float(clip["end_time"])
             i0 = max(0, int(c_start * sr))
@@ -902,7 +1091,11 @@ def retranscribe_clip_windows(
             if i1 <= i0 + sr * 0.3:
                 continue
 
-            slice_audio = wav_audio[i0:i1]
+            slice_audio = isolated_slices.get(clip_idx)
+            if slice_audio is None or len(slice_audio) == 0:
+                slice_audio = wav_audio[i0:i1]
+            clip_prompt = _build_clip_initial_prompt(clip, context_terms) if not _is_turbo_model(precision_model) else ""
+
             speech_chunks: list[tuple[int, int]] = []
             if get_speech_timestamps is not None and vad_opts is not None:
                 try:
@@ -920,8 +1113,17 @@ def retranscribe_clip_windows(
             for s_idx, e_idx in speech_chunks:
                 sub_audio = slice_audio[s_idx:e_idx]
                 sub_dur = len(sub_audio) / float(sr)
-                if sub_dur < 0.20:
+                if sub_dur < 0.25:
                     continue
+                if hasattr(sub_audio, "shape") and len(sub_audio) > 0:
+                    try:
+                        import numpy as np  # type: ignore
+
+                        chunk_rms = float(np.sqrt(np.mean(sub_audio**2)))
+                        if chunk_rms < 0.010:
+                            continue
+                    except Exception:
+                        pass
 
                 chunk_offset = c_start + (s_idx / float(sr))
                 chosen_lang = (
@@ -931,6 +1133,7 @@ def retranscribe_clip_windows(
                 )
                 kwargs: dict[str, Any] = {
                     "language": chosen_lang,
+                    "task": "transcribe",
                     "word_timestamps": True,
                     "vad_filter": use_vad_filter,
                     "beam_size": beam_size,
@@ -941,9 +1144,14 @@ def retranscribe_clip_windows(
                 }
                 if hotwords:
                     kwargs["hotwords"] = hotwords
+                if clip_prompt and chosen_lang == "th":
+                    kwargs["initial_prompt"] = clip_prompt
 
                 segs_iter, _ = model.transcribe(sub_audio, **kwargs)
                 for seg in segs_iter:
+                    seg_text = str(seg.text).strip()
+                    if _is_gibberish_transcript(seg_text):
+                        continue
                     words_list = [
                         {
                             "start": round(float(w.start) + chunk_offset, 3),
@@ -957,7 +1165,7 @@ def retranscribe_clip_windows(
                         {
                             "start": round(float(seg.start) + chunk_offset, 3),
                             "end": round(float(seg.end) + chunk_offset, 3),
-                            "text": str(seg.text).strip(),
+                            "text": seg_text,
                             "words": words_list,
                             "detected_language": chosen_lang,
                         }
@@ -1083,10 +1291,13 @@ def build_candidate_windows(
     if effective_duration <= 0:
         return []
 
-    # 1. Collect anchor events (audio spikes + OBS markers + chat bursts)
+    # 1. Collect anchor events (speech-weighted audio spikes + OBS markers + chat bursts)
     anchors: list[tuple[float, float]] = []
     for sp in spikes:
-        anchors.append((float(sp["time"]), float(sp["prominence"])))
+        sb_ratio = float(sp.get("speech_band_ratio", 0.75))
+        # Down-weight non-vocal sub-bass gunshots/explosions so genuine reactions stand out
+        weight = min(20.0, float(sp["prominence"])) * (0.45 + 0.75 * sb_ratio)
+        anchors.append((float(sp["time"]), weight))
     for mk in obs_markers:
         anchors.append((float(mk["time"]), 15.0))
     for ch in chat_bursts:
@@ -1100,18 +1311,19 @@ def build_candidate_windows(
             clusters.append((ts, ts, weight))
         else:
             c_start, _, c_weight = clusters[-1]
-            clusters[-1] = (c_start, ts, c_weight + weight * 0.7)
+            clusters[-1] = (c_start, ts, min(26.0, c_weight + weight * 0.45))
 
     # 3. Also generate fallback speech-density windows across the stream in case spikes are sparse
-    if transcript_segments:
+    clean_segments = [s for s in transcript_segments if not _is_gibberish_transcript(str(s.get("text", "")))]
+    if clean_segments:
         step_sec = max(20.0, min_clip_sec)
         cursor = 0.0
         while cursor < effective_duration:
             w_end = min(effective_duration, cursor + min_clip_sec + 15.0)
-            segs = [s for s in transcript_segments if s["end"] >= cursor and s["start"] <= w_end]
+            segs = [s for s in clean_segments if s["end"] >= cursor and s["start"] <= w_end]
             char_count = sum(len(s["text"]) for s in segs)
-            if char_count >= 15:
-                clusters.append((cursor, w_end, min(6.0, char_count / 45.0)))
+            if char_count >= 25:
+                clusters.append((cursor, w_end, min(9.0, char_count / 30.0)))
             cursor += step_sec
 
     # 4. Convert clusters to snapped [start, end] candidates and score each
@@ -1120,13 +1332,14 @@ def build_candidate_windows(
         start, end = _snap_window_to_segments(
             c_start,
             c_end,
-            transcript_segments,
+            clean_segments or transcript_segments,
             effective_duration,
             min_clip_sec,
             max_clip_sec,
         )
-        segs_in_win = [s for s in transcript_segments if s["end"] > start and s["start"] < end]
-        if not segs_in_win and not spikes:
+        all_segs_in_win = [s for s in transcript_segments if s["end"] > start and s["start"] < end]
+        valid_segs_in_win = [s for s in all_segs_in_win if not _is_gibberish_transcript(str(s.get("text", "")))]
+        if not all_segs_in_win and not spikes:
             continue
 
         peak_db = _max_db_in_window(db_series, window_sec, start, end)
@@ -1134,13 +1347,33 @@ def build_candidate_windows(
         matching_markers = [mk for mk in obs_markers if start <= mk["time"] <= end]
         matching_chat = [ch for ch in chat_bursts if start <= ch["time"] <= end]
 
-        word_count = sum(max(1, len(s.get("words") or s["text"].split())) for s in segs_in_win)
-        speech_score = min(8.0, word_count / 12.0)
-        spike_bonus = sum(float(sp["prominence"]) for sp in matching_spikes[:3]) * 0.6
-        marker_bonus = len(matching_markers) * 6.0
-        chat_bonus = len(matching_chat) * 3.5
-        total_score = round(anchor_score + speech_score + spike_bonus + marker_bonus + chat_bonus, 2)
+        valid_chars = sum(len(str(s.get("text", "")).replace(" ", "")) for s in valid_segs_in_win)
+        if valid_chars < 10 and not matching_markers and not matching_chat:
+            # Skip silent gunshot/gibberish-only windows with zero coherent dialogue
+            continue
 
+        word_count = sum(max(1, len(s.get("words") or s["text"].split())) for s in valid_segs_in_win)
+        speech_score = min(10.0, word_count / 10.0)
+        spike_bonus = min(
+            12.0,
+            sum(
+                min(18.0, float(sp["prominence"])) * (0.45 + 0.75 * float(sp.get("speech_band_ratio", 0.75)))
+                for sp in matching_spikes[:3]
+            ) * 0.35,
+        )
+        marker_bonus = len(matching_markers) * 8.0
+        chat_bonus = len(matching_chat) * 4.5
+        gibberish_ratio = (
+            1.0 - (len(valid_segs_in_win) / float(len(all_segs_in_win)))
+            if all_segs_in_win
+            else 0.0
+        )
+        base_score = min(22.0, anchor_score) + speech_score + spike_bonus + marker_bonus + chat_bonus
+        if gibberish_ratio > 0.50 and not matching_markers:
+            base_score *= 0.45
+        total_score = round(base_score, 2)
+
+        segs_out = valid_segs_in_win or all_segs_in_win
         raw_candidates.append(
             {
                 "start": start,
@@ -1152,8 +1385,8 @@ def build_candidate_windows(
                 "spike_count": len(matching_spikes),
                 "obs_markers": matching_markers,
                 "chat_bursts": matching_chat,
-                "transcript_text": " ".join(s["text"] for s in segs_in_win).strip(),
-                "segments": segs_in_win,
+                "transcript_text": " ".join(s["text"] for s in segs_out).strip(),
+                "segments": segs_out,
             }
         )
 

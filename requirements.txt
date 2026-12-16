@@ -6,9 +6,11 @@ PyYAML>=6.0.1
 requests>=2.32.0
 python-dotenv>=1.0.1
 
-# Audio Analysis & Signal Processing
+# Audio Analysis, Vocal Isolation & Computer Vision
 numpy>=1.26.4,<2.3.0
 scipy>=1.13.0
+opencv-python-headless>=4.10.0
+demucs>=4.1.0
 
 # Speech Recognition (CUDA 12.x/13.x; RTX 50-series Blackwell supports cu130 / cu128)
 faster-whisper>=1.1.0

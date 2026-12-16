@@ -383,6 +383,7 @@ def build_ffmpeg_render_command(
     filter_text: str | None = None,
     bgm_path: Path | None = None,
     sfx_events: list[tuple[float, Path]] | None = None,
+    pre_seek_seconds: float | None = None,
 ) -> list[str]:
     """Build the FFmpeg command for h264_nvenc (or libx264 fallback) MP4 encoding."""
     audio_codec = str(render_cfg.get("audio_codec", "aac"))
@@ -411,9 +412,14 @@ def build_ffmpeg_render_command(
     for _, sfx_path in sfx_events or []:
         extra_inputs.extend(["-i", str(sfx_path)])
 
+    seek_args: list[str] = []
+    if pre_seek_seconds is not None and pre_seek_seconds > 10.0:
+        seek_args = ["-ss", f"{max(0.0, pre_seek_seconds - 8.0):.3f}", "-copyts"]
+
     return [
         ffmpeg_bin,
         "-y",
+        *seek_args,
         "-i",
         str(video_path),
         *extra_inputs,
@@ -447,7 +453,7 @@ def render_clip_preview(
     """Render a single 9:16 preview MP4 clip into output_dir, returning (mp4_path, bgm_name)."""
     paths_cfg = config.get("paths", {})
     resolved_paths = config.get("resolved_paths", {})
-    obs_layout = config.get("obs_layout", {})
+    obs_layout = package.get("obs_layout") or package.get("clip", {}).get("obs_layout") or config.get("obs_layout", {})
     resolve_cfg = config.get("resolve_export", {})
     audio_cfg = config.get("audio", {})
     render_cfg = config.get("render", {})
@@ -512,6 +518,7 @@ def render_clip_preview(
     )
     filter_script_path.write_text(filter_text, encoding="utf-8")
 
+    pre_seek_s = min((float(s["source_start"]) for s in timeline_segments), default=0.0)
     cmd = build_ffmpeg_render_command(
         ffmpeg_bin=ffmpeg_bin,
         video_path=video_path,
@@ -522,6 +529,7 @@ def render_clip_preview(
         filter_text=filter_text,
         bgm_path=bgm_path,
         sfx_events=sfx_events,
+        pre_seek_seconds=pre_seek_s,
     )
     if logger:
         logger.info(
@@ -547,6 +555,7 @@ def render_clip_preview(
                 filter_text=filter_text,
                 bgm_path=bgm_path,
                 sfx_events=sfx_events,
+                pre_seek_seconds=pre_seek_s,
             )
             run_command(cpu_cmd, cwd=package_dir, logger=logger)
         else:
@@ -590,6 +599,7 @@ def run_step4(
                 "clip_id": pkg["clip"]["clip_id"],
                 "viral_score": pkg["clip"]["viral_score"],
                 "category": pkg["clip"]["category"],
+                "scene_type": pkg["clip"].get("scene_type", ""),
                 "hook_options": pkg["clip"]["hook_options"],
                 "caption_and_hashtags": caption,
                 "bgm_track": bgm_title,

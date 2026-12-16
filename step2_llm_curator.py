@@ -19,15 +19,16 @@ from typing import Any
 
 from pipeline_utils import clamp, load_config, release_cuda_memory, run_command, setup_logger
 
-DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and retention strategist for top Thai gaming and variety streamers (TikTok, YouTube Shorts, Instagram Reels). Your job is to analyze raw livestream transcripts, audio peak metrics, and extracted video keyframes to identify high-retention viral moments.
+DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and retention strategist for top Thai gaming and variety streamers (TikTok, YouTube Shorts, Instagram Reels). Your job is to analyze raw livestream transcripts, audio/speech excitement metrics, and extracted video keyframes/contact sheets to identify high-retention viral moments.
 
 ### EDITING & RETENTION RULES:
 1. **The 2-Second Hook Rule:** Never start a clip with dead air, throat clearing, or slow rambling. Set `start_time` 0.3–0.5 seconds before the exact sentence or action that creates immediate curiosity, tension, or laughter.
 2. **Tight Endings:** Cut `end_time` immediately after the punchline, reaction, or clutch play finishes. Never leave trailing silence.
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
-4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
-5. **Human, Trendy, Punchy Thai Hook Titles (`hook_options`):** Write hooks like a real top Thai gaming creator — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
-6. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions). Avoid selecting post-match summary/lobby screens unless there is a genuine hilarious reaction.
+4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์", "แคมป์มิด"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
+5. **Human, Trendy, Payoff-First Thai Hook Titles (`hook_options`):** Base hooks directly on the REAL punchline, fail, clutch, or reaction happening inside the clip — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
+6. **Strict Scene Classification & Quality Filter (`scene_type`):** Classify EVERY clip's dominant visual context accurately as one of: `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, `agent_select_or_menu`, `loading_or_scoreboard`. Routine `agent_select_or_menu` and `loading_or_scoreboard` clips MUST be scored below `5.0` unless there is an unmistakable viral punchline or uncontrollable laughter. Prefer 1 genuinely great gameplay/reaction clip over 3 mediocre lobby/chat clips!
+7. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions).
 
 ### OUTPUT FORMAT (STRICT JSON ONLY):
 Return a valid JSON object matching this exact schema. Do not include markdown fences or conversational text outside the JSON.
@@ -38,6 +39,7 @@ Return a valid JSON object matching this exact schema. Do not include markdown f
       "clip_id": "clip_01",
       "viral_score": 8.5,
       "category": "funny_fail | intense_clutch | chat_banter | storytelling",
+      "scene_type": "clutch_or_kill | funny_fail_in_game | active_gameplay | irl_chatting | agent_select_or_menu | loading_or_scoreboard",
       "start_time": 1425.40,
       "end_time": 1468.10,
       "teaser_segment": {
@@ -247,6 +249,7 @@ class OllamaClient:
 def _format_candidates_for_pass1(
     candidates: list[dict[str, Any]],
     max_pass1_clips: int,
+    feedback_context: str = "",
 ) -> str:
     """Format candidate windows and timestamped transcript lines for Pass 1 text/pacing review."""
     blocks: list[str] = []
@@ -273,14 +276,61 @@ def _format_candidates_for_pass1(
         )
         blocks.append(block)
 
+    fb_section = f"{feedback_context}\n\n" if feedback_context else ""
     return (
         f"Analyze the following {len(candidates)} stream highlight candidates. "
-        f"Select the top 3 to {max_pass1_clips} most viral moments, tighten start_time and end_time "
-        "to remove dead air > 0.4s, fix Thai gaming slang typos in corrected_segments, "
-        "identify a 1.5-2.0s teaser_segment climax, draft 3 Thai hook_options (<= 26 chars each), "
+        f"Prioritize moments with clear comedic payoff, clutch intensity, or dramatic reaction; "
+        "skip routine menu/lobby chatter or incoherent Whisper fragments. "
+        f"Select 1 to {max_pass1_clips} top viral moments, tighten start_time and end_time "
+        "to remove dead air > 0.4s, identify a 1.5-2.0s teaser_segment climax, draft 3 payoff-first Thai hook_options (<= 26 chars each), "
         "and generate edit_markers. Return STRICT JSON ONLY matching the schema.\n\n"
+        + fb_section
         + "\n\n".join(blocks)
     )
+
+
+def build_contact_sheet_image(
+    keyframes: list[dict[str, Any]],
+    output_path: Path,
+    cols: int = 3,
+    rows: int = 3,
+    tile_w: int = 426,
+    tile_h: int = 240,
+) -> Path | None:
+    """Stitch up to 9 keyframes into a timestamp-labeled 3x3 visual contact sheet for Pass 2."""
+    valid = [kf for kf in keyframes if kf.get("path") and Path(str(kf["path"])).exists()]
+    if len(valid) < 4:
+        return None
+    try:
+        import cv2  # type: ignore
+        import numpy as np  # type: ignore
+    except ImportError:
+        return None
+
+    max_tiles = cols * rows
+    if len(valid) > max_tiles:
+        step = (len(valid) - 1) / float(max_tiles - 1)
+        picked = [valid[round(i * step)] for i in range(max_tiles)]
+    else:
+        picked = valid[:max_tiles]
+
+    canvas = np.zeros((rows * tile_h, cols * tile_w, 3), dtype=np.uint8)
+    for idx, kf in enumerate(picked):
+        img = cv2.imread(str(kf["path"]))
+        if img is None:
+            continue
+        tile = cv2.resize(img, (tile_w, tile_h))
+        label = f"#{idx + 1} {float(kf['timestamp']):.1f}s ({int(float(kf['percentage']) * 100)}%)"
+        cv2.rectangle(tile, (4, 4), (210, 30), (15, 15, 22), -1)
+        cv2.putText(tile, label, (10, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 225, 255), 1, cv2.LINE_AA)
+        r_idx, c_idx = divmod(idx, cols)
+        y0, x0 = r_idx * tile_h, c_idx * tile_w
+        canvas[y0 : y0 + tile_h, x0 : x0 + tile_w] = tile
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if cv2.imwrite(str(output_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 88]):
+        return output_path
+    return None
 
 
 def extract_clip_keyframes(
@@ -340,34 +390,56 @@ def _encode_image_data_uri(image_path: Path) -> str:
 def _build_pass2_content(
     clip_draft: dict[str, Any],
     keyframes: list[dict[str, Any]],
+    contact_sheet_path: Path | None = None,
+    feedback_context: str = "",
 ) -> list[dict[str, Any]]:
-    """Construct multimodal user content (text + keyframe image_url parts) for Pass 2."""
+    """Construct multimodal user content (contact sheet + detail keyframes) for Pass 2 visual gating."""
     frame_desc = ", ".join(
         f"{int(kf['percentage'] * 100)}% at {kf['timestamp']:.2f}s" for kf in keyframes
     )
+    fb_block = f"\n{feedback_context}\n" if feedback_context else ""
     instruction = (
-        "PASS 2 VISUAL VERIFICATION:\n"
-        f"Inspect the {len(keyframes)} keyframes extracted across this candidate clip ({frame_desc}).\n"
-        "Verify whether the visuals show genuine high-retention action (killfeeds, clutch moments, "
-        "intense gameplay, funny webcam facial reactions, or strong comedic timing).\n"
-        "Penalize static post-match scoreboards, setup menus, or idle screens (score below 5.0).\n"
-        "Re-score `viral_score` honestly from 1 to 10 (discard-worthy clips score below 7.0), "
-        "refine `edit_markers` (ZOOM_IN_120 / SFX_BOOM) to match the visual moments, "
-        "keep ALL `corrected_segments` faithful line-by-line to what was actually spoken, "
-        "and return STRICT JSON ONLY with a single item inside `selected_clips`.\n\n"
+        "PASS 2 VISUAL VERIFICATION & SCENE FILTER:\n"
+        f"Inspect the visual timeline ({len(keyframes)} moments across {frame_desc}).\n"
+        "Classify `scene_type` honestly into ONE of:\n"
+        "  - `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, "
+        "`agent_select_or_menu`, `loading_or_scoreboard`.\n"
+        "CRITICAL QUALITY GATES:\n"
+        "1. If the frames mainly show Valorant/game Agent Select (`LOCK IN`), lobby queue, loading screen, "
+        "or static post-match scoreboard (`PLAY AGAIN` summary), set `scene_type` accordingly AND score `viral_score` BELOW 5.0 "
+        "(unless there is unmistakable extreme laughter or viral comedic chaos).\n"
+        "2. High scores (7.5-10.0) require visible in-game action (killfeeds, gunfights, clutch, whiff/fail) "
+        "or genuine strong webcam reaction + comedic timing.\n"
+        "3. Refine `edit_markers` (`ZOOM_IN_120` / `SFX_BOOM` / `SFX_WHOOSH`) to match visual events, "
+        "keep ALL `corrected_segments` faithful 1-to-1, and return STRICT JSON ONLY with a single item inside `selected_clips`.\n"
+        f"{fb_block}\n"
         "PASS 1 CLIP DRAFT:\n"
         + json.dumps(clip_draft, ensure_ascii=False, indent=2)
     )
     parts: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
-    for kf in keyframes:
-        kf_path = Path(kf["path"])
-        if kf_path.exists():
-            parts.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": _encode_image_data_uri(kf_path)},
-                }
-            )
+    attached_paths: list[Path] = []
+    if contact_sheet_path is not None and contact_sheet_path.exists():
+        attached_paths.append(contact_sheet_path)
+        if keyframes:
+            # Attach start, middle, and late detail keyframes alongside the 3x3 overview grid
+            detail_indices = sorted({0, len(keyframes) // 2, len(keyframes) - 1})
+            for di in detail_indices:
+                kp = Path(keyframes[di]["path"])
+                if kp.exists() and kp not in attached_paths:
+                    attached_paths.append(kp)
+    else:
+        for kf in keyframes:
+            kp = Path(kf["path"])
+            if kp.exists():
+                attached_paths.append(kp)
+
+    for img_path in attached_paths:
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": _encode_image_data_uri(img_path)},
+            }
+        )
     return parts
 
 
@@ -488,12 +560,18 @@ def _normalize_clip(
     corrected_clean.sort(key=lambda s: s["start"])
 
     category = str(raw_clip.get("category", "intense_clutch")).strip() or "intense_clutch"
+    scene_type = str(raw_clip.get("scene_type", "")).strip().lower() or "active_gameplay"
     caption = str(raw_clip.get("caption_and_hashtags", "#ไฮไลท์เกม #สตรีมเมอร์ไทย #GamingShorts")).strip()
+
+    # Programmatically cap scores of static menus / agent select / post-match scoreboards
+    if scene_type in {"agent_select_or_menu", "loading_or_scoreboard"}:
+        viral_score = min(viral_score, 4.6)
 
     return {
         "clip_id": str(raw_clip.get("clip_id") or f"clip_{idx:02d}"),
         "viral_score": round(viral_score, 2),
         "category": category,
+        "scene_type": scene_type,
         "start_time": round(start_time, 3),
         "end_time": round(end_time, 3),
         "teaser_segment": teaser_segment,
@@ -723,13 +801,19 @@ def _call_chat_json(
     return llm.chat_json(system_prompt=system_prompt, user_content=user_content)
 
 
-def _format_glossary_hint(verify_cfg: dict[str, Any]) -> str:
+def _format_glossary_hint(verify_cfg: dict[str, Any], extra_terms: list[str] | None = None) -> str:
     terms = verify_cfg.get("custom_glossary")
     if isinstance(terms, list) and terms:
         clean_terms = [str(t).strip() for t in terms if str(t).strip()]
     else:
         clean_terms = list(_DEFAULT_CUSTOM_GLOSSARY)
-    return ", ".join(clean_terms[:25])
+    seen = {t.lower() for t in clean_terms}
+    for term in extra_terms or []:
+        t = str(term).strip()
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            clean_terms.append(t)
+    return ", ".join(clean_terms[:35])
 
 
 def _select_pass3_keyframes(clip: dict[str, Any], verify_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1045,6 +1129,17 @@ def _persist_verified_step2_output(
             logger.warning("Could not persist verified subtitles to %s: %s", step2_json, exc)
 
 
+def _resolve_data_root(config: dict[str, Any]) -> Path | None:
+    resolved = config.get("resolved_paths") or {}
+    history_file = resolved.get("history_file")
+    if history_file:
+        return Path(history_file).parent
+    ws = resolved.get("workspace_dir")
+    if ws:
+        return Path(ws).parent
+    return None
+
+
 def verify_and_proofread_subtitles(
     config: dict[str, Any],
     clips: list[dict[str, Any]],
@@ -1058,7 +1153,18 @@ def verify_and_proofread_subtitles(
         return clips
 
     ollama_cfg = config.get("ollama", {})
-    verify_cfg = ollama_cfg.get("subtitle_verification") or {}
+    verify_cfg = dict(ollama_cfg.get("subtitle_verification") or {})
+    data_root = _resolve_data_root(config)
+    if data_root is not None:
+        try:
+            from feedback_memory import load_personal_glossary
+
+            personal_terms = load_personal_glossary(data_root)
+            if personal_terms:
+                merged_terms = list(verify_cfg.get("custom_glossary") or _DEFAULT_CUSTOM_GLOSSARY) + personal_terms
+                verify_cfg["custom_glossary"] = merged_terms
+        except Exception:
+            pass
     if not bool(verify_cfg.get("enabled", True)):
         for clip in clips:
             clip["subtitle_verification"] = {
@@ -1152,22 +1258,36 @@ def run_step2(
         logger=logger,
     )
 
-    max_pass1 = int(ollama_cfg.get("max_pass1_clips", 5))
+    max_pass1 = int(ollama_cfg.get("max_pass1_clips", 6))
     keyframe_pcts = [
         float(p)
         for p in ollama_cfg.get(
-            "keyframe_percentages", [0.04, 0.17, 0.31, 0.45, 0.59, 0.73, 0.87, 0.96]
+            "keyframe_percentages", [0.04, 0.16, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88, 0.96]
         )
     ]
-    keyframe_width = int(ollama_cfg.get("keyframe_width", 960))
+    keyframe_width = int(ollama_cfg.get("keyframe_width", 640))
     keyframes_root = run_dir / "keyframes"
+
+    data_root = _resolve_data_root(config)
+    feedback_context = ""
+    category_bias: dict[str, float] = {}
+    if data_root is not None:
+        try:
+            from feedback_memory import build_feedback_prompt_context, compute_category_adjustments
+
+            feedback_context = build_feedback_prompt_context(data_root)
+            category_bias = compute_category_adjustments(data_root / "feedback_memory.jsonl")
+        except Exception:
+            pass
 
     verified_clips: list[dict[str, Any]] = []
     try:
-        # Pass 1: Text + dB pacing selection
+        # Pass 1: Text + speech-weighted pacing selection
         if logger:
             logger.info("Running Pass 1 (Text & Pacing) on %d candidates via %s...", len(candidates), llm.model)
-        pass1_prompt = _format_candidates_for_pass1(candidates, max_pass1_clips=max_pass1)
+        pass1_prompt = _format_candidates_for_pass1(
+            candidates, max_pass1_clips=max_pass1, feedback_context=feedback_context
+        )
         pass1_raw = llm.chat_json(system_prompt=system_prompt, user_content=pass1_prompt)
         pass1_selected_raw = pass1_raw.get("selected_clips") or []
 
@@ -1181,27 +1301,34 @@ def run_step2(
             raise ValueError("Pass 1 returned no valid clips matching the required schema.")
 
         if logger:
-            logger.info("Pass 1 selected %d clips. Extracting keyframes for Pass 2...", len(pass1_clips))
+            logger.info("Pass 1 selected %d clips. Extracting keyframes & contact sheets for Pass 2...", len(pass1_clips))
 
-        # Pass 2: Extract 4 keyframes per clip and run multimodal visual verification
+        # Pass 2: Extract multi-frame contact sheet + keyframes and run multimodal visual verification
         for idx, draft in enumerate(pass1_clips, start=1):
             clip_id = draft["clip_id"]
+            clip_kf_dir = keyframes_root / clip_id
             keyframes = extract_clip_keyframes(
                 video_path=video_path,
                 clip_id=clip_id,
                 start_time=draft["start_time"],
                 end_time=draft["end_time"],
-                output_dir=keyframes_root / clip_id,
+                output_dir=clip_kf_dir,
                 percentages=keyframe_pcts,
                 width=keyframe_width,
                 ffmpeg_bin=ffmpeg_bin,
                 logger=logger,
             )
+            contact_sheet = build_contact_sheet_image(
+                keyframes=keyframes,
+                output_path=clip_kf_dir / f"{clip_id}_contact_sheet.jpg",
+            )
 
             try:
                 if logger:
                     logger.info("Running Pass 2 (Visual Verification) for %s...", clip_id)
-                pass2_content = _build_pass2_content(draft, keyframes)
+                pass2_content = _build_pass2_content(
+                    draft, keyframes, contact_sheet_path=contact_sheet, feedback_context=feedback_context
+                )
                 pass2_raw = llm.chat_json(system_prompt=system_prompt, user_content=pass2_content)
                 p2_list = pass2_raw.get("selected_clips") or []
                 if p2_list:
@@ -1209,7 +1336,12 @@ def run_step2(
                         p2_list[0], idx, video_duration, transcript_segments, spikes
                     )
                     if verified is not None:
+                        bias = float(category_bias.get(verified.get("category", ""), 0.0))
+                        if bias and verified.get("scene_type") not in {"agent_select_or_menu", "loading_or_scoreboard"}:
+                            verified["viral_score"] = round(clamp(float(verified["viral_score"]) + bias, 1.0, 10.0), 2)
                         verified["keyframes"] = keyframes
+                        if contact_sheet is not None:
+                            verified["contact_sheet_path"] = str(contact_sheet.resolve())
                         verified["pass1_score"] = draft["viral_score"]
                         verified_clips.append(verified)
                         continue
@@ -1218,6 +1350,8 @@ def run_step2(
                     logger.warning("Pass 2 verification failed for %s (%s); keeping Pass 1 draft.", clip_id, exc)
 
             draft["keyframes"] = keyframes
+            if contact_sheet is not None:
+                draft["contact_sheet_path"] = str(contact_sheet.resolve())
             draft["pass1_score"] = draft["viral_score"]
             verified_clips.append(draft)
     finally:

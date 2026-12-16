@@ -998,11 +998,29 @@ def run_step3(
             resolve_cfg=resolve_cfg,
         )
 
+        clip_obs_layout = clip.get("obs_layout")
+        if not isinstance(clip_obs_layout, dict):
+            try:
+                from layout_detector import detect_obs_layout_for_clip
+
+                clip_obs_layout = detect_obs_layout_for_clip(
+                    video_path=Path(media_info["video_path"]),
+                    clip=clip,
+                    media_info=media_info,
+                    config=config,
+                    sample_dir=package_dir / "layout_samples",
+                    logger=logger,
+                )
+            except Exception as exc:
+                if logger:
+                    logger.warning("Dynamic layout detection failed for %s (%s); using config obs_layout.", clip_id, exc)
+                clip_obs_layout = obs_layout
+
         fcpxml_str = generate_fcpxml(
             project_name=package_name,
             media_info=media_info,
             timeline_plan=timeline_plan,
-            obs_layout=obs_layout,
+            obs_layout=clip_obs_layout,
             resolve_cfg=resolve_cfg,
         )
         fcpxml_path = package_dir / f"{package_name}.fcpxml"
@@ -1042,6 +1060,7 @@ def run_step3(
             "srt_path": str(srt_path.resolve()),
             "ass_path": str(ass_path.resolve()),
             "burn_ass_path": str(burn_ass_path.resolve()),
+            "obs_layout": clip_obs_layout,
             "clip": clip,
             "timeline_plan": timeline_plan,
         }

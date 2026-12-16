@@ -42,6 +42,8 @@ whisper:
   # Fast & accurate Stage 1 scan (~18x realtime); Pass 3 LLM repairs Thai/English gaming slang
   model_size: "large-v3-turbo"
   precision_model_size: ""
+  vocal_isolation: "auto"
+  demucs_model: "htdemucs"
   device: "cuda"
   compute_type: "float16"
   language: "th"
@@ -52,11 +54,11 @@ whisper:
   vad_parameters:
     min_silence_duration_ms: 700
     speech_pad_ms: 250
-  condition_on_previous_text: true
+  condition_on_previous_text: false
   beam_size: 3
   # Candidate generation bounds (Step 2 pre-selection)
   min_candidates: 8
-  max_candidates: 12
+  max_candidates: 18
   min_clip_seconds: 25.0
   max_clip_seconds: 75.0
   merge_gap_seconds: 12.0
@@ -67,13 +69,13 @@ ollama:
   context_length: 32768
   temperature: 0.2
   timeout_seconds: 300
-  max_pass1_clips: 5
-  min_final_clips: 3
+  max_pass1_clips: 6
+  min_final_clips: 1
   max_final_clips: 5
   min_viral_score: 7.0
-  min_acceptable_score: 5.0
-  # 6 keyframes at 640px wide so Pass 2 vision completes in ~10s without saturating 16GB VRAM
-  keyframe_percentages: [0.05, 0.22, 0.40, 0.60, 0.80, 0.95]
+  min_acceptable_score: 5.5
+  # 9 keyframes at 640px wide -> stitched into 3x3 contact sheet + 3 detail frames for Pass 2
+  keyframe_percentages: [0.04, 0.16, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88, 0.96]
   keyframe_width: 640
   unload_after_use: true
   # Dedicated Pass 3 subtitle verification & Thai+English proofreading layer
@@ -82,7 +84,7 @@ ollama:
     two_step: true
     pass3a_temperature: 0.15
     pass3b_temperature: 0.05
-    include_keyframes: false
+    include_keyframes: true
     max_keyframes: 2
     low_confidence_threshold: 0.60
     high_confidence_threshold: 0.85
@@ -103,21 +105,22 @@ ollama:
       - "อัลติ (ulti)"
       - "โลว์แล้ว (low)"
       - "คัฟเวอร์ (cover)"
+      - "แคมป์มิด (camp mid)"
       - "โบร (bro)"
 
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)
   source_width: 1920
   source_height: 1080
-  # Layout mode: "split_webcam" (V1 gameplay top + V2 webcam bottom) or "gameplay_only"
-  mode: "split_webcam"
-  # Gameplay crop shifted left (x=260..1340) so bottom-right webcam never bleeds into gameplay
+  # "auto" detects webcam position dynamically per clip via YuNet + static border snapping (falls back cleanly if off)
+  mode: "auto"
+  auto_detect_webcam: true
+  # Fallback crops if auto-detection has no readable frames
   gameplay_crop:
     x: 260
     y: 0
     w: 1080
     h: 1080
-  # Webcam crop framing the bottom-right camera cleanly without clipping head/shoulders
   webcam_crop:
     x: 1350
     y: 760
