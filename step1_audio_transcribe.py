@@ -624,13 +624,26 @@ _WHISPER_OUTRO_HALLUCINATIONS = (
     "please subscribe",
     "subtitles by",
     "ขอบคุณที่รับชม",
+    "พบกันใหม่",
     "ฝากกดติดตาม",
+    "กดติดตาม",
+    "สินค้า เป็น",
+    "โปรโมท สินค้า",
     "สวัสดีครับ ขอบคุณทุกคน",
+    "ขอบคุณ สำหรับ ช่วง นี้",
+    "ขอบคุณ สำหรับ เพลง นี้",
+    "ขอบคุณสำหรับช่วงนี้",
+    "ขอบคุณสำหรับเพลงนี้",
 )
 
 
+def _is_thai_finetuned_model(model_name: str) -> bool:
+    low = model_name.lower()
+    return any(tag in low for tag in ("biodatlab", "whisper-th", "pathumma", "thonburian"))
+
+
 def _is_gibberish_transcript(text: str) -> bool:
-    """Detect Whisper Thai consonant-soup or YouTube outro hallucinations over non-speech noise."""
+    """Detect Whisper Thai consonant-soup or YouTube/ad outro hallucinations over non-speech noise."""
     cleaned = _sanitize_segment_text(text)
     if _is_artifact_only_text(cleaned):
         return True
@@ -649,6 +662,23 @@ def _is_gibberish_transcript(text: str) -> bool:
     rare_chars = sum(1 for ch in cleaned if ch in "ฌฎฏฐฑฒณษศฬฤ")
     non_space = max(1, len(cleaned.replace(" ", "")))
     if non_space >= 4 and (rare_chars / float(non_space)) >= 0.45:
+        return True
+    return False
+
+
+def _is_short_chunk_hallucination(text: str, duration_seconds: float) -> bool:
+    """Drop gibberish, outro/ad boilerplate, and impossible-rate burst hallucinations."""
+    if _is_gibberish_transcript(text):
+        return True
+    cleaned = _sanitize_segment_text(text)
+    if "ครั๊ย" in cleaned or "สวัสดีครัว" in cleaned:
+        return True
+    compact = re.sub(r"\s+", "", cleaned)
+    n_chars = len(compact)
+    cps = n_chars / max(0.05, duration_seconds)
+    if duration_seconds < 1.2 and ((n_chars >= 20 and cps > 22.0) or cps > 28.0):
+        return True
+    if n_chars >= 35 and cps > 34.0:
         return True
     return False
 
@@ -760,7 +790,7 @@ def _choose_chunk_language(
     default_language: str = "th",
 ) -> str:
     """Constrained Thai vs English gate on a VAD speech chunk (prevents spurious EN switches)."""
-    if default_language != "th" or duration_seconds < 0.70:
+    if default_language != "th" or duration_seconds < 0.85:
         return default_language
     detect_fn = getattr(model, "detect_language", None)
     if not callable(detect_fn):
@@ -773,7 +803,7 @@ def _choose_chunk_language(
 
     p_th = prob_map.get("th", 0.0)
     p_en = prob_map.get("en", 0.0)
-    if p_en >= 0.85 and p_en > p_th * 4.0 and p_th <= 0.05:
+    if p_en >= 0.88 and p_en > p_th * 5.0 and p_th <= 0.04:
         return "en"
     return "th"
 
@@ -917,6 +947,44 @@ def _should_isolate_vocals(whisper_cfg: dict[str, Any], media_info: dict[str, An
     return game_ord is None or game_ord == mic_ord
 
 
+def _normalize_speech_rms(
+    audio: Any,
+    sample_rate: int = 16000,
+    target_rms_db: float = -18.0,
+    peak_ceiling: float = 0.95,
+    max_gain_db: float = 34.0,
+) -> Any:
+    """Normalize quiet dialogue to target_rms_db using active speech frames + soft tanh limiter."""
+    import numpy as np  # type: ignore
+
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+
+    frame_len = max(1, int(0.1 * max(1, sample_rate)))
+    n_frames = arr.size // frame_len
+    if n_frames >= 2:
+        frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(np.square(frames), axis=1) + 1e-12)
+        max_frame_rms = float(np.max(frame_rms))
+        active = frame_rms[frame_rms >= max(1e-5, max_frame_rms * 0.12)]
+        speech_rms = float(np.sqrt(np.mean(np.square(active)))) if active.size else float(np.sqrt(np.mean(np.square(arr))))
+    else:
+        speech_rms = float(np.sqrt(np.mean(np.square(arr))))
+
+    if speech_rms < 1e-6:
+        return arr
+
+    cur_db = 20.0 * float(np.log10(max(speech_rms, 1e-7)))
+    gain_db = min(max_gain_db, max(-12.0, target_rms_db - cur_db))
+    scaled = arr * float(10.0 ** (gain_db / 20.0))
+
+    max_abs = float(np.max(np.abs(scaled)))
+    if max_abs > peak_ceiling:
+        scaled = np.tanh(scaled / peak_ceiling) * peak_ceiling
+    return scaled.astype(np.float32)
+
+
 def isolate_vocals_demucs(
     wav_audio: Any,
     sample_rate: int,
@@ -972,10 +1040,12 @@ def isolate_vocals_demucs(
             if hp_sos is not None:
                 vocals_sr = sps.sosfilt(hp_sos, vocals_sr).astype(np.float32)
 
-            peak = float(np.max(np.abs(vocals_sr))) if vocals_sr.size else 0.0
-            if peak > 1e-4:
-                gain = min(8.0, 0.78 / peak)
-                vocals_sr = np.clip(vocals_sr * gain, -1.0, 1.0).astype(np.float32)
+            vocals_sr = _normalize_speech_rms(
+                vocals_sr,
+                sample_rate=sample_rate,
+                target_rms_db=-18.0,
+                peak_ceiling=0.95,
+            )
             isolated[idx] = vocals_sr
     except Exception as exc:
         if logger:
@@ -1016,6 +1086,26 @@ def _build_clip_initial_prompt(
     return f"{_DEFAULT_BILINGUAL_INITIAL_PROMPT} {hint_tail}".strip()
 
 
+def _resolve_ct2_model_arg(model_id: str) -> str:
+    """Resolve nested HuggingFace CTranslate2 subdirectories (e.g. plan12345/pathumma-whisper-ct2)."""
+    if "/" not in model_id or Path(model_id).exists():
+        return model_id
+    if "pathumma" not in model_id.lower():
+        return model_id
+    try:
+        from huggingface_hub import snapshot_download  # type: ignore
+
+        snap = Path(snapshot_download(model_id))
+        if (snap / "model.bin").is_file():
+            return str(snap)
+        for sub in snap.iterdir():
+            if sub.is_dir() and (sub / "model.bin").is_file():
+                return str(sub)
+    except Exception:
+        pass
+    return model_id
+
+
 def retranscribe_clip_windows(
     wav_path: Path,
     clips: list[dict[str, Any]],
@@ -1024,7 +1114,7 @@ def retranscribe_clip_windows(
     media_info: dict[str, Any] | None = None,
     context_terms: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run vocal-isolated, VAD-chunked bilingual Thai/English Whisper ONLY on final selected clips."""
+    """Run vocal-isolated, VAD-chunked Thai/bilingual Whisper ONLY on final selected clips."""
     precision_model = _resolve_precision_model(whisper_cfg)
     if not precision_model or not wav_path.exists() or not clips:
         return []
@@ -1056,26 +1146,39 @@ def retranscribe_clip_windows(
     device = str(whisper_cfg.get("device", "cuda"))
     compute_type = str(whisper_cfg.get("compute_type", "float16"))
     language = str(whisper_cfg.get("language", "th"))
-    bilingual_gate = bool(whisper_cfg.get("precision_multilingual", True)) and language == "th"
+    is_thai_ft = _is_thai_finetuned_model(precision_model)
+    is_turbo = _is_turbo_model(precision_model)
+
+    if is_thai_ft and not bool(whisper_cfg.get("precision_force_bilingual_gate", False)):
+        bilingual_gate = False
+    else:
+        bilingual_gate = bool(whisper_cfg.get("precision_multilingual", not is_thai_ft)) and language == "th"
+
     beam_size = int(whisper_cfg.get("precision_beam_size", 5))
+    min_chunk_rms = float(whisper_cfg.get("precision_min_chunk_rms", 0.002))
+    use_hotwords = bool(whisper_cfg.get("precision_use_hotwords", False))
+    use_clip_prompt = bool(whisper_cfg.get("precision_use_clip_prompt", False))
+
     explicit_hotwords = str(whisper_cfg.get("hotwords") or "").strip()
     extra_ctx = " ".join(str(t).strip() for t in (context_terms or [])[:15] if str(t).strip())
-    if _is_turbo_model(precision_model):
-        hotwords = explicit_hotwords
+    if not use_hotwords or is_thai_ft or is_turbo:
+        hotwords = ""
     else:
         hotwords = " ".join(p for p in (explicit_hotwords or _DEFAULT_GAMING_HOTWORDS, extra_ctx) if p).strip()
 
     if logger:
         logger.info(
-            "Running high-precision Whisper (%s, bilingual_gate=%s, vocal_isolated=%d/%d) on %d selected clips...",
+            "Running high-precision Whisper (%s, bilingual_gate=%s, hotwords=%s, vocal_isolated=%d/%d) on %d selected clips...",
             precision_model,
             bilingual_gate,
+            bool(hotwords),
             len(isolated_slices),
             len(clips),
             len(clips),
         )
 
-    model = WhisperModel(precision_model, device=device, compute_type=compute_type)
+    model_arg = _resolve_ct2_model_arg(precision_model)
+    model = WhisperModel(model_arg, device=device, compute_type=compute_type)
     refined_segments: list[dict[str, Any]] = []
     try:
         vad_opts = (
@@ -1093,8 +1196,17 @@ def retranscribe_clip_windows(
 
             slice_audio = isolated_slices.get(clip_idx)
             if slice_audio is None or len(slice_audio) == 0:
-                slice_audio = wav_audio[i0:i1]
-            clip_prompt = _build_clip_initial_prompt(clip, context_terms) if not _is_turbo_model(precision_model) else ""
+                slice_audio = _normalize_speech_rms(
+                    wav_audio[i0:i1],
+                    sample_rate=sr,
+                    target_rms_db=-18.0,
+                    peak_ceiling=0.95,
+                )
+            clip_prompt = (
+                _build_clip_initial_prompt(clip, context_terms)
+                if (use_clip_prompt and not is_thai_ft and not is_turbo)
+                else ""
+            )
 
             speech_chunks: list[tuple[int, int]] = []
             if get_speech_timestamps is not None and vad_opts is not None:
@@ -1120,7 +1232,7 @@ def retranscribe_clip_windows(
                         import numpy as np  # type: ignore
 
                         chunk_rms = float(np.sqrt(np.mean(sub_audio**2)))
-                        if chunk_rms < 0.010:
+                        if chunk_rms < min_chunk_rms:
                             continue
                     except Exception:
                         pass
@@ -1150,7 +1262,8 @@ def retranscribe_clip_windows(
                 segs_iter, _ = model.transcribe(sub_audio, **kwargs)
                 for seg in segs_iter:
                     seg_text = str(seg.text).strip()
-                    if _is_gibberish_transcript(seg_text):
+                    seg_dur = max(0.05, float(seg.end) - float(seg.start))
+                    if _is_short_chunk_hallucination(seg_text, min(seg_dur, sub_dur)):
                         continue
                     words_list = [
                         {
@@ -1183,26 +1296,51 @@ def merge_refined_clip_segments(
     refined_segments: list[dict[str, Any]],
     clips: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Replace segments inside successfully re-transcribed clip windows while keeping all others."""
+    """Replace segments inside safely re-transcribed clip windows while guarding against coverage/conf drops."""
     if not refined_segments or not clips:
         return list(base_segments)
 
-    covered_windows: list[tuple[float, float]] = []
+    accepted_windows: list[tuple[float, float]] = []
+    accepted_refined: list[dict[str, Any]] = []
+    seen_refined_keys: set[tuple[float, float, str]] = set()
+
     for clip in clips:
         c_s = float(clip["start_time"])
         c_e = float(clip["end_time"])
-        has_refined = any(float(r["end"]) > c_s and float(r["start"]) < c_e for r in refined_segments)
-        if has_refined:
-            covered_windows.append((c_s, c_e))
+        base_in_clip = [s for s in base_segments if float(s["end"]) > c_s and float(s["start"]) < c_e]
+        ref_in_clip = [r for r in refined_segments if float(r["end"]) > c_s and float(r["start"]) < c_e]
+        if not ref_in_clip:
+            continue
 
-    if not covered_windows:
+        ref_mean_prob = sum(float(r.get("avg_prob", 1.0)) for r in ref_in_clip) / float(len(ref_in_clip))
+        base_mean_prob = (
+            sum(float(b.get("avg_prob", 1.0)) for b in base_in_clip) / float(len(base_in_clip))
+            if base_in_clip
+            else 0.0
+        )
+
+        # Coverage & confidence safety: never overwrite >2 Stage 1 lines with a degenerate <3 line
+        # or ultra-low-confidence (<0.25 avg_prob) Stage 2b output.
+        if len(ref_in_clip) < 3 and len(base_in_clip) > 2:
+            continue
+        if ref_mean_prob < 0.25 and len(base_in_clip) > 2 and base_mean_prob >= ref_mean_prob:
+            continue
+
+        accepted_windows.append((c_s, c_e))
+        for r in ref_in_clip:
+            key = (float(r["start"]), float(r["end"]), str(r.get("text", "")))
+            if key not in seen_refined_keys:
+                seen_refined_keys.add(key)
+                accepted_refined.append(r)
+
+    if not accepted_windows:
         return list(base_segments)
 
     kept_base = [
         seg for seg in base_segments
-        if not any(float(seg["end"]) > w_s and float(seg["start"]) < w_e for w_s, w_e in covered_windows)
+        if not any(float(seg["end"]) > w_s and float(seg["start"]) < w_e for w_s, w_e in accepted_windows)
     ]
-    merged = kept_base + list(refined_segments)
+    merged = kept_base + accepted_refined
     merged.sort(key=lambda s: float(s.get("start", 0.0)))
     return merged
 

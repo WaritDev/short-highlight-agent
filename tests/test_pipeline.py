@@ -1355,6 +1355,225 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             self.assertIn("1v4 โคตรเดือด", ctx)
             self.assertIn("intense_clutch", ctx)
 
+    def test_rms_normalization_outro_filter_and_coverage_merge_safety(self) -> None:
+        import numpy as np  # type: ignore
+
+        sr = 16000
+        t = np.linspace(0.0, 2.0, sr * 2, endpoint=False)
+        # Quiet -42 dBFS speech tone plus a brief 0.15 transient (soft-limited below 0.95)
+        quiet = 0.011 * np.sin(2.0 * np.pi * 440.0 * t)
+        quiet[sr // 2 : sr // 2 + 20] = 0.15
+        norm = step1_audio_transcribe._normalize_speech_rms(
+            quiet, sample_rate=sr, target_rms_db=-18.0, peak_ceiling=0.95
+        )
+        rms_db = 20.0 * float(np.log10(np.sqrt(np.mean(norm**2))))
+        self.assertGreater(rms_db, -20.5)
+        self.assertLessEqual(float(np.max(np.abs(norm))), 0.951)
+
+        # Thai fine-tuned model detection & outro/burst hallucination filter
+        self.assertTrue(
+            step1_audio_transcribe._is_thai_finetuned_model("Vinxscribe/biodatlab-whisper-th-large-v3-faster")
+        )
+        self.assertTrue(step1_audio_transcribe._is_thai_finetuned_model("plan12345/pathumma-whisper-ct2"))
+        self.assertFalse(step1_audio_transcribe._is_thai_finetuned_model("large-v3"))
+
+        self.assertTrue(step1_audio_transcribe._is_short_chunk_hallucination("สวัสดีครับ ขอบคุณที่รับชมคลิปนี้", 0.5))
+        self.assertTrue(step1_audio_transcribe._is_short_chunk_hallucination("สินค้า เป็น ยี่สิบ เจ็ด กล่อง", 0.6))
+        self.assertTrue(step1_audio_transcribe._is_short_chunk_hallucination("กขคงจฉชซญฎฏฐฑฒณดตถทธน", 0.4))
+        self.assertFalse(step1_audio_transcribe._is_short_chunk_hallucination("20 โรบัค ให้ผมที", 1.3))
+
+        # Coverage & confidence safety in merge_refined_clip_segments
+        base_segs = [
+            {"start": 10.0, "end": 12.0, "text": "a1", "avg_prob": 0.70},
+            {"start": 12.5, "end": 14.5, "text": "a2", "avg_prob": 0.72},
+            {"start": 15.0, "end": 17.0, "text": "a3", "avg_prob": 0.68},
+            {"start": 17.5, "end": 19.5, "text": "a4", "avg_prob": 0.75},
+            {"start": 30.0, "end": 32.0, "text": "b1", "avg_prob": 0.65},
+            {"start": 32.5, "end": 34.5, "text": "b2", "avg_prob": 0.66},
+            {"start": 35.0, "end": 37.0, "text": "b3", "avg_prob": 0.67},
+            {"start": 50.0, "end": 52.0, "text": "c1", "avg_prob": 0.60},
+            {"start": 52.5, "end": 54.5, "text": "c2", "avg_prob": 0.62},
+            {"start": 55.0, "end": 57.0, "text": "c3", "avg_prob": 0.64},
+        ]
+        clips = [
+            {"start_time": 10.0, "end_time": 20.0},
+            {"start_time": 30.0, "end_time": 38.0},
+            {"start_time": 50.0, "end_time": 58.0},
+        ]
+        refined = [
+            # Clip 1: <3 lines -> rejected vs 4 Stage 1 lines
+            {"start": 10.2, "end": 11.5, "text": "nice", "avg_prob": 0.05},
+            # Clip 2: >=3 lines but avg_prob < 0.25 -> rejected vs 0.66 Stage 1 lines
+            {"start": 30.2, "end": 31.5, "text": "x1", "avg_prob": 0.10},
+            {"start": 32.6, "end": 34.0, "text": "x2", "avg_prob": 0.12},
+            {"start": 35.1, "end": 36.5, "text": "x3", "avg_prob": 0.15},
+            # Clip 3: >=3 lines & healthy confidence -> accepted
+            {"start": 50.1, "end": 51.9, "text": "new_c1", "avg_prob": 0.80},
+            {"start": 52.6, "end": 54.4, "text": "new_c2", "avg_prob": 0.82},
+            {"start": 55.1, "end": 56.9, "text": "new_c3", "avg_prob": 0.85},
+        ]
+        merged = step1_audio_transcribe.merge_refined_clip_segments(base_segs, refined, clips)
+        texts = [m["text"] for m in merged]
+        self.assertEqual(texts, ["a1", "a2", "a3", "a4", "b1", "b2", "b3", "new_c1", "new_c2", "new_c3"])
+
+    def test_deepseek_env_loading_pass3_and_noise_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / ".env").write_text(
+                "DEEPSEEK_API_KEY=ds-test-key\nDEEPSEEK_MODEL=deepseek-chat\n",
+                encoding="utf-8",
+            )
+            cfg_file = tmp / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "paths": {"workspace_dir": "./ws"},
+                        "deepseek": {"enabled": True, "use_for_pass3": True, "api_key": ""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DEEPSEEK_API_KEY", None)
+                os.environ.pop("DEEPSEEK_MODEL", None)
+                loaded = pipeline_utils.load_config(cfg_file)
+                self.assertEqual(loaded["deepseek"]["api_key"], "ds-test-key")
+                self.assertEqual(loaded["deepseek"]["model"], "deepseek-chat")
+
+            # DeepSeekTextClient strips vision parts and uses Bearer auth + json_object
+            ds_calls: list[dict] = []
+
+            def fake_ds_post(url, json=None, headers=None, timeout=None):
+                ds_calls.append({"url": url, "json": json, "headers": headers})
+                return mock.Mock(
+                    raise_for_status=mock.Mock(),
+                    json=lambda: {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": '{"repairs": [{"id": 0, "text": "ok"}]}',
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            with mock.patch.dict(sys.modules, {"requests": types.SimpleNamespace(post=fake_ds_post)}):
+                ds_client = step2_llm_curator.DeepSeekTextClient(api_key="ds-test-key")
+                out = ds_client.chat_json(
+                    "sys",
+                    [
+                        {"type": "text", "text": "hello"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAA"}},
+                    ],
+                )
+                self.assertEqual(out["repairs"][0]["text"], "ok")
+                self.assertIsNone(ds_client.unload_model())
+                self.assertTrue(ds_calls[0]["url"].endswith("/chat/completions"))
+                self.assertEqual(ds_calls[0]["headers"]["Authorization"], "Bearer ds-test-key")
+                self.assertEqual(ds_calls[0]["json"]["messages"][1]["content"], "hello")
+
+            # Pass 3 via DeepSeek: converts Thai-phonetic loanwords & blocks NOISE_GUARD guesses
+            cfg = _make_test_config(tmp)
+            cfg["deepseek"] = {
+                "enabled": True,
+                "use_for_pass3": True,
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "api_key": "ds-live",
+                "timeout_seconds": 30,
+            }
+            t_segs = [
+                {
+                    "start": 10.0,
+                    "end": 12.0,
+                    "text": "nice",
+                    "avg_prob": 0.04,
+                    "min_prob": 0.02,
+                    "low_confidence": True,
+                    "words": [{"start": 10.0, "end": 12.0, "word": "nice", "probability": 0.04}],
+                },
+                {
+                    "start": 12.5,
+                    "end": 15.0,
+                    "text": "เติม20โรบัคในแวลอแรนต์",
+                    "avg_prob": 0.82,
+                    "min_prob": 0.78,
+                    "low_confidence": False,
+                    "words": [],
+                },
+            ]
+            clips_ds = [
+                {
+                    "clip_id": "clip_01",
+                    "start_time": 10.0,
+                    "end_time": 15.0,
+                    "hook_options": ["เมื่อเติมเกม"],
+                    "corrected_segments": [
+                        {"start": 10.0, "end": 12.0, "text": "nice"},
+                        {"start": 12.5, "end": 15.0, "text": "เติม 20 โรบัค ใน แวลอแรนต์"},
+                    ],
+                }
+            ]
+
+            ds_responses = [
+                {
+                    "repairs": [
+                        {"id": 0, "text": "ไอ้สัสมั่วแล้ว"},
+                        {"id": 1, "text": "เติม 20 Robux ใน Valorant"},
+                    ],
+                    "hook_options": ["เติม 20 Robux เฉย 😂"],
+                },
+                {
+                    "verified_lines": [
+                        {"id": 0, "text": "ไอ้สัส"},
+                        {"id": 1, "text": "เติม 20 Robux ใน Valorant"},
+                    ],
+                    "hook_options": ["เติม 20 Robux เฉย 😂"],
+                },
+            ]
+            with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", side_effect=ds_responses):
+                with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                    res_ds = step2_llm_curator.verify_and_proofread_subtitles(cfg, clips_ds, t_segs)
+
+            self.assertEqual(res_ds[0]["subtitle_verification"]["provider"], "deepseek")
+            self.assertEqual(res_ds[0]["corrected_segments"][0]["text"], "nice")
+            self.assertEqual(res_ds[0]["corrected_segments"][1]["text"], "เติม 20 Robux ใน Valorant")
+            release_mock.assert_not_called()
+
+            # Fallback to local Ollama when DeepSeek fails
+            clips_fb = [
+                {
+                    "clip_id": "clip_01",
+                    "start_time": 10.0,
+                    "end_time": 15.0,
+                    "hook_options": ["เติมเกม"],
+                    "corrected_segments": [{"start": 12.5, "end": 15.0, "text": "เติม 20 โรบัค"}],
+                }
+            ]
+            ollama_resps = [
+                {"repairs": [{"id": 0, "text": "เติม 20 Robux"}], "hook_options": ["เติม 20 Robux เฉย"]},
+                {"verified_lines": [{"id": 0, "text": "เติม 20 Robux"}], "hook_options": ["เติม 20 Robux เฉย"]},
+            ]
+            with mock.patch.object(
+                step2_llm_curator.DeepSeekTextClient,
+                "chat_json",
+                side_effect=RuntimeError("503 Service Unavailable"),
+            ):
+                with mock.patch.object(
+                    step2_llm_curator.OllamaClient, "chat_json", side_effect=ollama_resps
+                ):
+                    with mock.patch.object(step2_llm_curator.OllamaClient, "unload_model") as unload_mock:
+                        with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                            res_fb = step2_llm_curator.verify_and_proofread_subtitles(
+                                cfg, clips_fb, [t_segs[1]]
+                            )
+
+            self.assertEqual(res_fb[0]["subtitle_verification"]["provider"], "ollama")
+            self.assertEqual(res_fb[0]["corrected_segments"][0]["text"], "เติม 20 Robux")
+            unload_mock.assert_called_once()
+            release_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

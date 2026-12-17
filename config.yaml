@@ -39,16 +39,17 @@ audio:
   min_spike_distance_seconds: 8.0
 
 whisper:
-  # Fast & accurate Stage 1 scan (~18x realtime); Pass 3 LLM repairs Thai/English gaming slang
+  # Fast & accurate Stage 1 scan (~18x realtime); Step 2b Thai-tuned model + Pass 3 LLM repair Thai/EN gaming slang
   model_size: "large-v3-turbo"
-  precision_model_size: ""
+  precision_model_size: "Vinxscribe/biodatlab-whisper-th-large-v3-faster"
   vocal_isolation: "auto"
   demucs_model: "htdemucs"
   device: "cuda"
   compute_type: "float16"
   language: "th"
   multilingual: false
-  precision_multilingual: true
+  precision_multilingual: false
+  precision_use_hotwords: false
   word_timestamps: true
   vad_filter: true
   vad_parameters:
@@ -88,16 +89,20 @@ ollama:
     max_keyframes: 2
     low_confidence_threshold: 0.60
     high_confidence_threshold: 0.85
+    noise_guard_threshold: 0.20
     max_hook_chars: 26
     max_length_expansion_ratio: 2.5
     custom_glossary:
       - "Valorant"
+      - "Robux"
       - "Steam"
       - "YouTube"
       - "Twitch"
       - "Discord"
       - "OBS"
       - "AI"
+      - "โรบัค (Robux)"
+      - "แวลอแรนต์ (Valorant)"
       - "ฟลอว์เลส (flawless)"
       - "สตรีม (stream)"
       - "คลัทช์ (clutch)"
@@ -107,6 +112,15 @@ ollama:
       - "คัฟเวอร์ (cover)"
       - "แคมป์มิด (camp mid)"
       - "โบร (bro)"
+
+deepseek:
+  enabled: true
+  use_for_pass3: true
+  base_url: "https://api.deepseek.com/v1"
+  model: "deepseek-chat"
+  # Recommended: keep credential in .env as DEEPSEEK_API_KEY
+  api_key: ""
+  timeout_seconds: 60
 
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)

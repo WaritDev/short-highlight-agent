@@ -240,6 +240,14 @@ def load_config(config_path: str | Path) -> dict[str, Any]:
         except ValueError:
             pass
 
+    deepseek_cfg = config.setdefault("deepseek", {})
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        deepseek_cfg["api_key"] = os.environ["DEEPSEEK_API_KEY"].strip()
+    if os.environ.get("DEEPSEEK_BASE_URL"):
+        deepseek_cfg["base_url"] = os.environ["DEEPSEEK_BASE_URL"].strip()
+    if os.environ.get("DEEPSEEK_MODEL"):
+        deepseek_cfg["model"] = os.environ["DEEPSEEK_MODEL"].strip()
+
     return config
 
 

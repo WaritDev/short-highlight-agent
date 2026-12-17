@@ -12,6 +12,7 @@ import base64
 import inspect
 import json
 import logging
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -25,7 +26,7 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 1. **The 2-Second Hook Rule:** Never start a clip with dead air, throat clearing, or slow rambling. Set `start_time` 0.3–0.5 seconds before the exact sentence or action that creates immediate curiosity, tension, or laughter.
 2. **Tight Endings:** Cut `end_time` immediately after the punchline, reaction, or clutch play finishes. Never leave trailing silence.
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
-4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` often mishears Thai/English gaming callouts (e.g., "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์", "แคมป์มิด"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
+4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` / Thai Whisper fine-tunes often mishear or Thai-transliterate gaming callouts (e.g., "โรบัค"/"โลบัค" -> "Robux", "แวลอแรนต์" -> "Valorant", "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์", "อัลติ", "แคมป์มิด"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Robux, Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai, and NEVER invent Thai dialogue out of unintelligible low-confidence noise. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
 5. **Human, Trendy, Payoff-First Thai Hook Titles (`hook_options`):** Base hooks directly on the REAL punchline, fail, clutch, or reaction happening inside the clip — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
 6. **Strict Scene Classification & Quality Filter (`scene_type`):** Classify EVERY clip's dominant visual context accurately as one of: `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, `agent_select_or_menu`, `loading_or_scoreboard`. Routine `agent_select_or_menu` and `loading_or_scoreboard` clips MUST be scored below `5.0` unless there is an unmistakable viral punchline or uncontrollable laughter. Prefer 1 genuinely great gameplay/reaction clip over 3 mediocre lobby/chat clips!
 7. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions).
@@ -71,12 +72,15 @@ _MULTI_SPACE_RE = re.compile(r"\s+")
 
 _DEFAULT_CUSTOM_GLOSSARY = [
     "Valorant",
+    "Robux",
     "Steam",
     "YouTube",
     "Twitch",
     "Discord",
     "OBS",
     "AI",
+    "โรบัค (Robux)",
+    "แวลอแรนต์ (Valorant)",
     "ฟลอว์เลส (flawless)",
     "สตรีม (stream)",
     "คลัทช์ (clutch)",
@@ -132,6 +136,8 @@ def extract_json_payload(raw_text: str) -> dict[str, Any]:
 
 class OllamaClient:
     """HTTP client for Ollama's OpenAI-compatible /v1/chat/completions and VRAM unload endpoint."""
+
+    supports_vision: bool = True
 
     def __init__(
         self,
@@ -244,6 +250,83 @@ class OllamaClient:
         except Exception as exc:
             if self.logger:
                 self.logger.warning("Could not unload Ollama model cleanly: %s", exc)
+
+
+class DeepSeekTextClient:
+    """OpenAI-compatible text-only client for DeepSeek API (Pass 3 subtitle proofreading)."""
+
+    supports_vision: bool = False
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.deepseek.com/v1",
+        model: str = "deepseek-chat",
+        temperature: float = 0.15,
+        timeout_seconds: int = 60,
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.temperature = temperature
+        self.timeout_seconds = timeout_seconds
+        self.logger = logger
+
+    def chat_json(
+        self,
+        system_prompt: str,
+        user_content: str | list[dict[str, Any]],
+        temperature: float | None = None,
+    ) -> dict[str, Any]:
+        """Send a strict text-only JSON request to DeepSeek /chat/completions."""
+        import requests  # type: ignore
+
+        if not self.api_key:
+            raise ValueError("DEEPSEEK_API_KEY is not configured.")
+
+        if isinstance(user_content, list):
+            user_text = "\n".join(
+                str(part.get("text", ""))
+                for part in user_content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+        else:
+            user_text = str(user_content)
+
+        effective_temp = self.temperature if temperature is None else float(temperature)
+        url = f"{self.base_url}/chat/completions"
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "temperature": effective_temp,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        resp = requests.post(url, json=payload, headers=headers, timeout=self.timeout_seconds)
+        resp.raise_for_status()
+        body = resp.json()
+        choices = body.get("choices") or []
+        if not choices:
+            raise ValueError(f"DeepSeek returned no choices: {body}")
+
+        message = choices[0].get("message") or {}
+        content = message.get("content", "")
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") for part in content if isinstance(part, dict)
+            )
+        return extract_json_payload(str(content))
+
+    def unload_model(self) -> None:
+        """Remote API uses zero local GPU VRAM; never call Ollama unload."""
+        return None
 
 
 def _format_candidates_for_pass1(
@@ -663,6 +746,29 @@ def _is_hallucinated_expansion(raw_text: str, candidate_text: str, max_ratio: fl
     return False
 
 
+def _is_unsupported_noise_guess(
+    raw_text: str,
+    candidate_text: str,
+    avg_prob: float,
+    noise_thresh: float = 0.20,
+) -> bool:
+    """Prevent Pass 3 from inventing Thai dialogue out of ultra-low-confidence noise (<0.20)."""
+    if avg_prob >= noise_thresh:
+        return False
+    raw_clean = _normalize_subtitle_text(raw_text)
+    cand_clean = _normalize_subtitle_text(candidate_text)
+    if not cand_clean or cand_clean == raw_clean:
+        return False
+    # Never fabricate Thai sentences out of low-confidence English/ASCII noise tokens (e.g. "nice" -> "ไอ้สัส")
+    if raw_clean.isascii() and not cand_clean.isascii():
+        return True
+    if len(cand_clean) > max(len(raw_clean) * 1.5 + 6.0, 18.0):
+        return True
+    if len(raw_clean.split()) <= 1 and len(raw_clean) <= 6 and len(cand_clean.split()) >= 2 and not cand_clean.isascii():
+        return True
+    return False
+
+
 def _extract_segment_confidence(seg: dict[str, Any], low_thresh: float) -> dict[str, Any]:
     """Compute segment confidence metrics from Step 1 metadata or word probabilities."""
     words = seg.get("words") or []
@@ -899,9 +1005,11 @@ def _build_pass3a_messages(
     clip: dict[str, Any],
     anchor_segs: list[dict[str, Any]],
     verify_cfg: dict[str, Any],
+    allow_vision: bool = True,
 ) -> tuple[str, str | list[dict[str, Any]]]:
     """Build Pass 3a prompt: Thai+English contextual & phonetic Whisper hallucination repair."""
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
+    noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     glossary_hint = _format_glossary_hint(verify_cfg)
 
     line_rows: list[str] = []
@@ -909,11 +1017,13 @@ def _build_pass3a_messages(
         tags = [f"conf={s['avg_prob']:.2f}"]
         if s["detected_language"]:
             tags.append(f"lang={s['detected_language']}")
-        if s["low_conf"]:
+        if s["avg_prob"] < noise_thresh:
+            tags.append("NOISE_GUARD")
+        elif s["low_conf"]:
             lw = f"[{','.join(s['low_words'])}]" if s["low_words"] else ""
             tags.append(f"LOW_CONF{lw}")
         row = f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) raw={json.dumps(s['raw_text'], ensure_ascii=False)}"
-        if s["pass2_text"]:
+        if s["pass2_text"] and s["avg_prob"] >= noise_thresh:
             row += f" | pass2_draft={json.dumps(s['pass2_text'], ensure_ascii=False)}"
         line_rows.append(row)
 
@@ -924,14 +1034,17 @@ def _build_pass3a_messages(
     )
     sys_msg = (
         "You are a Thai+English gaming & variety livestream subtitle repair specialist (Pass 3a).\n"
-        "Your job is to reconstruct the exact spoken words from Whisper ASR transcripts without changing meaning.\n"
+        "Your job is to reconstruct the exact spoken words from Whisper ASR transcripts without inventing dialogue.\n"
         "RULES:\n"
-        "1. Repair Whisper phonetic hallucinations (especially LOW_CONF lines/tokens), broken leading/trailing Thai fragments "
-        "(e.g. 'งโหด'->'โหด', 'BRO ค'->'โบร'), and gaming slang ('ฟ้าวล้าค์'->'ฟลอว์เลส', 'STEEM'->'สตรีม', 'โอนไลฟ์'->'ออนไลฟ์', 'บรู'->'โบร').\n"
-        "2. Preserve natural Thai spoken particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, เนี่ย, ดิ, ป่ะ, ว่ะ, เว้ย, โคตร, จัด).\n"
-        "3. Keep English words/sentences in English with accurate spelling & casing (NEVER translate English lines into Thai).\n"
-        "4. Keep strict 1-to-1 line count: NEVER drop, merge, split, or move dialogue across numbered IDs. Return one entry per ID.\n"
-        f"5. Rewrite `hook_options` (3 punchy Thai gamer hooks, <= {max_hook_chars} chars each; NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI clichés).\n"
+        "1. Repair Thai-phonetic gaming loanwords & Whisper mishearings back to crisp Thai+English gaming slang "
+        "(e.g. 'โรบัค'/'โลบัค'->'Robux', 'แวลอแรนต์'->'Valorant', 'ฟ้าวล้าค์'->'ฟลอว์เลส', 'STEEM'->'สตรีม', "
+        "'โอนไลฟ์'->'ออนไลฟ์', 'บรู'->'โบร', 'อัตติ'->'อัลติ', 'งโหด'->'โหด', 'BRO ค'->'โบร'; keep ฟลอว์เลส/คลัทช์/สไปค์/อัลติ clean).\n"
+        "2. NOISE_GUARD (avg_prob < 0.20): NEVER invent, guess, or fabricate Thai dialogue or profanity out of ultra-low-confidence noise "
+        "(e.g. never turn 'nice' or unintelligible fragments into guessed Thai sentences). Preserve raw phrasing cleanly.\n"
+        "3. Preserve natural Thai spoken particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, เนี่ย, ดิ, ป่ะ, ว่ะ, เว้ย, โคตร, จัด).\n"
+        "4. Keep English words/sentences in English with accurate spelling & casing (NEVER translate English lines into Thai).\n"
+        "5. Keep strict 1-to-1 line count: NEVER drop, merge, split, or move dialogue across numbered IDs. Return one entry per ID.\n"
+        f"6. Rewrite `hook_options` (3 punchy Thai gamer hooks, <= {max_hook_chars} chars each; NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI clichés).\n"
         'Return STRICT JSON ONLY: {"repairs": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
     )
     user_text = (
@@ -944,6 +1057,8 @@ def _build_pass3a_messages(
         + "\n".join(line_rows)
     )
 
+    if not allow_vision:
+        return sys_msg, user_text
     keyframes = _select_pass3_keyframes(clip, verify_cfg)
     if not keyframes:
         return sys_msg, user_text
@@ -968,15 +1083,21 @@ def _build_pass3b_messages(
 ) -> tuple[str, str]:
     """Build Pass 3b prompt: strict Thai orthography/particles, English spelling, and Whisper-fidelity audit."""
     high_thresh = float(verify_cfg.get("high_confidence_threshold", 0.85))
+    noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
     glossary_hint = _format_glossary_hint(verify_cfg)
 
     rows: list[str] = []
     for s in anchor_segs:
         cand = pass3a_texts.get(s["id"], s["raw_text"])
-        conf_tag = "HIGH_CONF" if (s["avg_prob"] >= high_thresh and not s["low_conf"]) else (
-            "LOW_CONF" if s["low_conf"] else "MED_CONF"
-        )
+        if s["avg_prob"] < noise_thresh:
+            conf_tag = "NOISE_GUARD"
+        elif s["avg_prob"] >= high_thresh and not s["low_conf"]:
+            conf_tag = "HIGH_CONF"
+        elif s["low_conf"]:
+            conf_tag = "LOW_CONF"
+        else:
+            conf_tag = "MED_CONF"
         rows.append(
             f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, conf={s['avg_prob']:.2f} {conf_tag}) "
             f"raw={json.dumps(s['raw_text'], ensure_ascii=False)} | "
@@ -988,10 +1109,10 @@ def _build_pass3b_messages(
         "Audit every `draft` line against `raw` Whisper speech and surrounding clip dialogue:\n"
         "1. Thai Spelling & Spoken Particles: fix Thai spelling/tone marks/vowels and ensure natural spoken particles "
         "(นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) without turning casual speech into stiff textbook Thai.\n"
-        "2. English & Mixed Spacing: verify English words/gaming terms (Steam, YouTube, Valorant, bro, clutch, flawless, GG) "
+        "2. English & Gaming Loanwords: verify English words/gaming terms (Robux, Steam, YouTube, Valorant, bro, clutch, flawless, spike, GG) "
         "are spelled & capitalized cleanly with clean spacing between Thai and English words. Never translate English to Thai.\n"
-        "3. Anti-Hallucination Check: for HIGH_CONF lines, keep faithful to `raw` unless fixing an obvious typo/casing/particle. "
-        "If `draft` invented words unsupported by `raw` phonetics or leaked text from an adjacent ID, revert/correct it.\n"
+        "3. Anti-Hallucination & NOISE_GUARD: for HIGH_CONF lines, keep faithful to `raw`. For NOISE_GUARD lines (avg_prob < 0.20), "
+        "revert any guessed/invented words back to `raw` unless fixing a tiny obvious typo/casing. Never leak text from an adjacent ID.\n"
         "4. Keep exact 1-to-1 IDs: never drop, merge, or reorder IDs.\n"
         f"5. Audit `hook_options` (3 hooks, <= {max_hook_chars} chars each, zero AI clichés like 'เมื่อ...' or 'จังหวะนี้คือที่สุด').\n"
         'Return STRICT JSON ONLY: {"verified_lines": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
@@ -1006,15 +1127,33 @@ def _build_pass3b_messages(
     return sys_msg, user_text
 
 
+def _is_valid_pass3_candidate(
+    raw_text: str,
+    candidate_text: str,
+    avg_prob: float,
+    max_ratio: float,
+    noise_thresh: float,
+) -> bool:
+    if not candidate_text:
+        return False
+    if _is_hallucinated_expansion(raw_text, candidate_text, max_ratio):
+        return False
+    if _is_unsupported_noise_guess(raw_text, candidate_text, avg_prob, noise_thresh):
+        return False
+    return True
+
+
 def _verify_single_clip_subtitles(
-    llm: OllamaClient,
+    llm: Any,
     clip: dict[str, Any],
     transcript_segments: list[dict[str, Any]],
     verify_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
-) -> None:
+    fallback_factory: Any = None,
+) -> tuple[Any, bool]:
     """Run Pass 3a + Pass 3b subtitle verification on a single clip with strict timestamp/line lock."""
     low_thresh = float(verify_cfg.get("low_confidence_threshold", 0.60))
+    noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     max_ratio = float(verify_cfg.get("max_length_expansion_ratio", 2.5))
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
     two_step = bool(verify_cfg.get("two_step", True))
@@ -1023,16 +1162,42 @@ def _verify_single_clip_subtitles(
 
     anchor_segs = _build_clip_anchor_segments(clip, transcript_segments, low_thresh=low_thresh)
     if not anchor_segs:
-        return
+        return llm, False
 
+    active_llm = llm
+    switched_to_fallback = False
     passes_run: list[str] = []
     pass3a_map: dict[int, str] = {}
     working_hooks = list(clip.get("hook_options") or [])
 
+    def _invoke_with_fallback(build_fn: Any, temp: float) -> dict[str, Any]:
+        nonlocal active_llm, switched_to_fallback
+        allow_vis = bool(getattr(active_llm, "supports_vision", True))
+        sys_msg, usr_msg = build_fn(allow_vis)
+        try:
+            return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
+        except Exception as exc:
+            if fallback_factory is not None and not switched_to_fallback:
+                if logger:
+                    logger.warning(
+                        "Pass 3 primary LLM (%s) failed for %s (%s); falling back to local Ollama.",
+                        getattr(active_llm, "model", "remote"),
+                        clip.get("clip_id"),
+                        exc,
+                    )
+                active_llm = fallback_factory()
+                switched_to_fallback = True
+                allow_vis = bool(getattr(active_llm, "supports_vision", True))
+                sys_msg, usr_msg = build_fn(allow_vis)
+                return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
+            raise
+
     # Pass 3a: Contextual & phonetic repair
     try:
-        sys_3a, usr_3a = _build_pass3a_messages(clip, anchor_segs, verify_cfg)
-        resp_3a = _call_chat_json(llm, sys_3a, usr_3a, temperature=temp_3a)
+        resp_3a = _invoke_with_fallback(
+            lambda allow_vis: _build_pass3a_messages(clip, anchor_segs, verify_cfg, allow_vision=allow_vis),
+            temp_3a,
+        )
         passes_run.append("3a")
         pass3a_map = _parse_line_map(resp_3a, ("repairs", "verified_lines", "lines"))
         hooks_3a = [str(h).strip() for h in (resp_3a.get("hook_options") or []) if str(h).strip()]
@@ -1045,20 +1210,27 @@ def _verify_single_clip_subtitles(
     # Validate Pass 3a candidates against raw text before feeding Pass 3b
     stage_a_texts: dict[int, str] = {}
     for s in anchor_segs:
-        baseline = s["pass2_text"] or s["raw_text"]
+        raw_norm = _normalize_subtitle_text(s["raw_text"]) or s["raw_text"]
+        baseline = (
+            s["pass2_text"]
+            if (s["pass2_text"] and s["avg_prob"] >= noise_thresh)
+            else raw_norm
+        )
         cand = _normalize_subtitle_text(pass3a_map.get(s["id"], baseline))
-        if not cand or _is_hallucinated_expansion(s["raw_text"], cand, max_ratio):
-            cand = _normalize_subtitle_text(baseline) or s["raw_text"]
+        if not _is_valid_pass3_candidate(s["raw_text"], cand, s["avg_prob"], max_ratio, noise_thresh):
+            cand = _normalize_subtitle_text(baseline) or raw_norm
         stage_a_texts[s["id"]] = cand
 
     # Pass 3b: Strict Thai+English orthography, particle & Whisper-fidelity audit
     pass3b_map: dict[int, str] = {}
     if two_step and passes_run:
         try:
-            sys_3b, usr_3b = _build_pass3b_messages(
-                clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg
+            resp_3b = _invoke_with_fallback(
+                lambda _allow_vis: _build_pass3b_messages(
+                    clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg
+                ),
+                temp_3b,
             )
-            resp_3b = _call_chat_json(llm, sys_3b, usr_3b, temperature=temp_3b)
             passes_run.append("3b")
             pass3b_map = _parse_line_map(resp_3b, ("verified_lines", "repairs", "lines"))
             hooks_3b = [str(h).strip() for h in (resp_3b.get("hook_options") or []) if str(h).strip()]
@@ -1076,7 +1248,7 @@ def _verify_single_clip_subtitles(
         chosen = stage_a
         if s["id"] in pass3b_map:
             cand_b = _normalize_subtitle_text(pass3b_map[s["id"]])
-            if cand_b and not _is_hallucinated_expansion(s["raw_text"], cand_b, max_ratio):
+            if _is_valid_pass3_candidate(s["raw_text"], cand_b, s["avg_prob"], max_ratio, noise_thresh):
                 chosen = cand_b
         if chosen != raw_norm:
             lines_modified += 1
@@ -1094,13 +1266,16 @@ def _verify_single_clip_subtitles(
         fallback_hooks=list(clip.get("hook_options") or []),
         max_chars=max_hook_chars,
     )
+    provider_name = "deepseek" if isinstance(active_llm, DeepSeekTextClient) else "ollama"
     clip["subtitle_verification"] = {
         "enabled": True,
         "two_step": two_step,
+        "provider": provider_name,
         "passes_run": passes_run,
         "lines_total": len(final_segments),
         "lines_modified": lines_modified,
     }
+    return active_llm, switched_to_fallback
 
 
 def _persist_verified_step2_output(
@@ -1140,11 +1315,26 @@ def _resolve_data_root(config: dict[str, Any]) -> Path | None:
     return None
 
 
+def _make_ollama_pass3_client(
+    ollama_cfg: dict[str, Any],
+    verify_cfg: dict[str, Any],
+    logger: logging.Logger | None = None,
+) -> OllamaClient:
+    return OllamaClient(
+        base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
+        model=str(ollama_cfg.get("model", "gemma4:12b")),
+        context_length=int(ollama_cfg.get("context_length", 32768)),
+        temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
+        timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
+        logger=logger,
+    )
+
+
 def verify_and_proofread_subtitles(
     config: dict[str, Any],
     clips: list[dict[str, Any]],
     transcript_segments: list[dict[str, Any]],
-    client: OllamaClient | None = None,
+    client: Any | None = None,
     run_dir: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> list[dict[str, Any]]:
@@ -1153,6 +1343,7 @@ def verify_and_proofread_subtitles(
         return clips
 
     ollama_cfg = config.get("ollama", {})
+    deepseek_cfg = config.get("deepseek", {})
     verify_cfg = dict(ollama_cfg.get("subtitle_verification") or {})
     data_root = _resolve_data_root(config)
     if data_root is not None:
@@ -1180,27 +1371,47 @@ def verify_and_proofread_subtitles(
     if not transcript_segments and not any(c.get("corrected_segments") for c in clips):
         return clips
 
-    llm = client or OllamaClient(
-        base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
-        model=str(ollama_cfg.get("model", "gemma4:12b")),
-        context_length=int(ollama_cfg.get("context_length", 32768)),
-        temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
-        timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
-        logger=logger,
-    )
+    fallback_factory = None
+    if client is not None:
+        active_llm: Any = client
+        used_local_ollama = isinstance(client, OllamaClient) or not isinstance(client, DeepSeekTextClient)
+    else:
+        ds_enabled = bool(deepseek_cfg.get("enabled", True)) and bool(deepseek_cfg.get("use_for_pass3", True))
+        ds_key = str(deepseek_cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+        if ds_enabled and ds_key:
+            active_llm = DeepSeekTextClient(
+                api_key=ds_key,
+                base_url=str(deepseek_cfg.get("base_url", "https://api.deepseek.com/v1")),
+                model=str(deepseek_cfg.get("model", "deepseek-chat")),
+                temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
+                timeout_seconds=int(deepseek_cfg.get("timeout_seconds", 60)),
+                logger=logger,
+            )
+            fallback_factory = lambda: _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
+            used_local_ollama = False
+            if logger:
+                logger.info("Using DeepSeek (%s) for text-only Pass 3 subtitle verification.", active_llm.model)
+        else:
+            active_llm = _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
+            used_local_ollama = True
+
     try:
         for clip in clips:
-            _verify_single_clip_subtitles(
-                llm=llm,
+            active_llm, switched = _verify_single_clip_subtitles(
+                llm=active_llm,
                 clip=clip,
                 transcript_segments=transcript_segments,
                 verify_cfg=verify_cfg,
                 logger=logger,
+                fallback_factory=fallback_factory,
             )
+            if switched:
+                used_local_ollama = True
     finally:
-        if bool(ollama_cfg.get("unload_after_use", True)):
-            llm.unload_model()
-        release_cuda_memory(logger=logger)
+        if used_local_ollama:
+            if bool(ollama_cfg.get("unload_after_use", True)):
+                active_llm.unload_model()
+            release_cuda_memory(logger=logger)
 
     _persist_verified_step2_output(run_dir, clips, logger=logger)
     return clips
