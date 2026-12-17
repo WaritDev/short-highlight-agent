@@ -253,7 +253,7 @@ class OllamaClient:
 
 
 class DeepSeekTextClient:
-    """OpenAI-compatible text-only client for DeepSeek API (Pass 3 subtitle proofreading)."""
+    """OpenAI-compatible text-only client for DeepSeek API (Pass 1 & Pass 3)."""
 
     supports_vision: bool = False
 
@@ -264,6 +264,7 @@ class DeepSeekTextClient:
         model: str = "deepseek-chat",
         temperature: float = 0.15,
         timeout_seconds: int = 60,
+        disable_thinking: bool = True,
         logger: logging.Logger | None = None,
     ) -> None:
         self.api_key = api_key.strip()
@@ -271,6 +272,7 @@ class DeepSeekTextClient:
         self.model = model
         self.temperature = temperature
         self.timeout_seconds = timeout_seconds
+        self.disable_thinking = bool(disable_thinking)
         self.logger = logger
 
     def chat_json(
@@ -305,6 +307,8 @@ class DeepSeekTextClient:
                 {"role": "user", "content": user_text},
             ],
         }
+        if self.disable_thinking:
+            payload["thinking"] = {"type": "disabled"}
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -1315,6 +1319,33 @@ def _resolve_data_root(config: dict[str, Any]) -> Path | None:
     return None
 
 
+def _make_deepseek_client(
+    config: dict[str, Any],
+    use_flag: str,
+    default_use: bool,
+    temperature: float,
+    logger: logging.Logger | None = None,
+) -> DeepSeekTextClient | None:
+    """Create a DeepSeekTextClient when enabled, flagged for this pass, and keyed."""
+    deepseek_cfg = config.get("deepseek") or {}
+    if not bool(deepseek_cfg.get("enabled", True)):
+        return None
+    if not bool(deepseek_cfg.get(use_flag, default_use)):
+        return None
+    ds_key = str(deepseek_cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
+    if not ds_key:
+        return None
+    return DeepSeekTextClient(
+        api_key=ds_key,
+        base_url=str(deepseek_cfg.get("base_url", "https://api.deepseek.com/v1")),
+        model=str(deepseek_cfg.get("model", "deepseek-chat")),
+        temperature=temperature,
+        timeout_seconds=int(deepseek_cfg.get("timeout_seconds", 60)),
+        disable_thinking=bool(deepseek_cfg.get("disable_thinking", True)),
+        logger=logger,
+    )
+
+
 def _make_ollama_pass3_client(
     ollama_cfg: dict[str, Any],
     verify_cfg: dict[str, Any],
@@ -1343,7 +1374,6 @@ def verify_and_proofread_subtitles(
         return clips
 
     ollama_cfg = config.get("ollama", {})
-    deepseek_cfg = config.get("deepseek", {})
     verify_cfg = dict(ollama_cfg.get("subtitle_verification") or {})
     data_root = _resolve_data_root(config)
     if data_root is not None:
@@ -1376,17 +1406,15 @@ def verify_and_proofread_subtitles(
         active_llm: Any = client
         used_local_ollama = isinstance(client, OllamaClient) or not isinstance(client, DeepSeekTextClient)
     else:
-        ds_enabled = bool(deepseek_cfg.get("enabled", True)) and bool(deepseek_cfg.get("use_for_pass3", True))
-        ds_key = str(deepseek_cfg.get("api_key") or os.environ.get("DEEPSEEK_API_KEY") or "").strip()
-        if ds_enabled and ds_key:
-            active_llm = DeepSeekTextClient(
-                api_key=ds_key,
-                base_url=str(deepseek_cfg.get("base_url", "https://api.deepseek.com/v1")),
-                model=str(deepseek_cfg.get("model", "deepseek-chat")),
-                temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
-                timeout_seconds=int(deepseek_cfg.get("timeout_seconds", 60)),
-                logger=logger,
-            )
+        ds_client = _make_deepseek_client(
+            config=config,
+            use_flag="use_for_pass3",
+            default_use=True,
+            temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
+            logger=logger,
+        )
+        if ds_client is not None:
+            active_llm = ds_client
             fallback_factory = lambda: _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
             used_local_ollama = False
             if logger:
@@ -1491,15 +1519,41 @@ def run_step2(
         except Exception:
             pass
 
+    pass1_ds = (
+        None
+        if client is not None
+        else _make_deepseek_client(
+            config=config,
+            use_flag="use_for_pass1",
+            default_use=True,
+            temperature=float(ollama_cfg.get("temperature", 0.2)),
+            logger=logger,
+        )
+    )
+    pass1_provider = "deepseek" if isinstance(client, DeepSeekTextClient) else "ollama"
     verified_clips: list[dict[str, Any]] = []
+    used_ollama = client is not None or pass1_ds is None
     try:
-        # Pass 1: Text + speech-weighted pacing selection
-        if logger:
-            logger.info("Running Pass 1 (Text & Pacing) on %d candidates via %s...", len(candidates), llm.model)
+        # Pass 1: Text + speech-weighted pacing selection (DeepSeek text API when configured, else Ollama)
         pass1_prompt = _format_candidates_for_pass1(
             candidates, max_pass1_clips=max_pass1, feedback_context=feedback_context
         )
-        pass1_raw = llm.chat_json(system_prompt=system_prompt, user_content=pass1_prompt)
+        if pass1_ds is not None:
+            try:
+                if logger:
+                    logger.info("Running Pass 1 (Text & Pacing) on %d candidates via DeepSeek (%s)...", len(candidates), pass1_ds.model)
+                pass1_raw = pass1_ds.chat_json(system_prompt=system_prompt, user_content=pass1_prompt)
+                pass1_provider = "deepseek"
+            except Exception as exc:
+                if logger:
+                    logger.warning("DeepSeek Pass 1 failed (%s); falling back to local Ollama %s.", exc, llm.model)
+                used_ollama = True
+                pass1_raw = llm.chat_json(system_prompt=system_prompt, user_content=pass1_prompt)
+                pass1_provider = "ollama"
+        else:
+            if logger:
+                logger.info("Running Pass 1 (Text & Pacing) on %d candidates via %s...", len(candidates), llm.model)
+            pass1_raw = llm.chat_json(system_prompt=system_prompt, user_content=pass1_prompt)
         pass1_selected_raw = pass1_raw.get("selected_clips") or []
 
         pass1_clips: list[dict[str, Any]] = []
@@ -1515,6 +1569,7 @@ def run_step2(
             logger.info("Pass 1 selected %d clips. Extracting keyframes & contact sheets for Pass 2...", len(pass1_clips))
 
         # Pass 2: Extract multi-frame contact sheet + keyframes and run multimodal visual verification
+        used_ollama = True
         for idx, draft in enumerate(pass1_clips, start=1):
             clip_id = draft["clip_id"]
             clip_kf_dir = keyframes_root / clip_id
@@ -1566,9 +1621,10 @@ def run_step2(
             draft["pass1_score"] = draft["viral_score"]
             verified_clips.append(draft)
     finally:
-        if bool(ollama_cfg.get("unload_after_use", True)):
-            llm.unload_model()
-        release_cuda_memory(logger=logger)
+        if used_ollama:
+            if bool(ollama_cfg.get("unload_after_use", True)):
+                llm.unload_model()
+            release_cuda_memory(logger=logger)
 
     final_clips = filter_verified_clips(
         verified_clips,
@@ -1581,6 +1637,7 @@ def run_step2(
     output_payload = {
         "run_id": step1_data["run_id"],
         "media_info": media_info,
+        "pass1_provider": pass1_provider,
         "selected_clips": final_clips,
         "all_verified_clips": verified_clips,
     }

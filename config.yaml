@@ -115,7 +115,9 @@ ollama:
 
 deepseek:
   enabled: true
+  use_for_pass1: true
   use_for_pass3: true
+  disable_thinking: true
   base_url: "https://api.deepseek.com/v1"
   model: "deepseek-chat"
   # Recommended: keep credential in .env as DEEPSEEK_API_KEY

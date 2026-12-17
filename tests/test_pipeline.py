@@ -1472,6 +1472,13 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
                 self.assertTrue(ds_calls[0]["url"].endswith("/chat/completions"))
                 self.assertEqual(ds_calls[0]["headers"]["Authorization"], "Bearer ds-test-key")
                 self.assertEqual(ds_calls[0]["json"]["messages"][1]["content"], "hello")
+                self.assertEqual(ds_calls[0]["json"]["thinking"], {"type": "disabled"})
+
+                ds_client_think = step2_llm_curator.DeepSeekTextClient(
+                    api_key="ds-test-key", disable_thinking=False
+                )
+                ds_client_think.chat_json("sys", "hello")
+                self.assertNotIn("thinking", ds_calls[1]["json"])
 
             # Pass 3 via DeepSeek: converts Thai-phonetic loanwords & blocks NOISE_GUARD guesses
             cfg = _make_test_config(tmp)
@@ -1571,6 +1578,114 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
 
             self.assertEqual(res_fb[0]["subtitle_verification"]["provider"], "ollama")
             self.assertEqual(res_fb[0]["corrected_segments"][0]["text"], "เติม 20 Robux")
+            unload_mock.assert_called_once()
+            release_mock.assert_called_once()
+
+    def test_run_step2_deepseek_pass1_and_ollama_vision_pass2_with_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            cfg["deepseek"] = {
+                "enabled": True,
+                "use_for_pass1": True,
+                "use_for_pass3": True,
+                "disable_thinking": True,
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "api_key": "ds-live",
+                "timeout_seconds": 30,
+            }
+            run_dir = cfg["resolved_paths"]["workspace_dir"] / "run_ds_p1"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            step1_data = {
+                "run_id": "run_ds_p1",
+                "media_info": {"video_path": str(tmp / "Videos" / "stream.mkv"), "duration": 120.0},
+                "transcript_segments": [{"start": 10.0, "end": 40.0, "text": "แตกหนึ่ง สวยพี่", "words": []}],
+                "spikes": [{"time": 35.0, "prominence": 15.0}],
+                "candidates": [
+                    {
+                        "candidate_id": "cand_01",
+                        "start": 10.0,
+                        "end": 42.0,
+                        "duration": 32.0,
+                        "peak_db": -12.0,
+                        "relative_db": 20.0,
+                        "spike_score": 24.0,
+                        "obs_markers": [],
+                        "chat_bursts": [],
+                        "segments": [{"start": 10.0, "end": 40.0, "text": "แตกหนึ่ง สวยพี่"}],
+                    }
+                ],
+            }
+            pass1_resp = {
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.4,
+                        "category": "intense_clutch",
+                        "scene_type": "clutch_or_kill",
+                        "start_time": 10.0,
+                        "end_time": 40.0,
+                        "teaser_segment": {"start": 34.0, "end": 35.8},
+                        "hook_options": ["แตกหนึ่งสวยจัด!"],
+                        "caption_and_hashtags": "คลัทช์ #Valorant",
+                        "edit_markers": [],
+                        "corrected_segments": [{"start": 10.0, "end": 40.0, "text": "แตกหนึ่ง สวยพี่"}],
+                    }
+                ]
+            }
+            pass2_resp = {
+                "selected_clips": [{**pass1_resp["selected_clips"][0], "viral_score": 9.1}]
+            }
+
+            def fake_ffmpeg(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b"FAKEJPEG")
+                return mock.Mock(returncode=0)
+
+            # Case 1: DeepSeek handles Pass 1, Ollama handles Pass 2 vision + unload
+            with mock.patch("step2_llm_curator.run_command", side_effect=fake_ffmpeg):
+                with mock.patch.object(
+                    step2_llm_curator.DeepSeekTextClient, "chat_json", return_value=pass1_resp
+                ) as ds_p1_mock:
+                    with mock.patch.object(
+                        step2_llm_curator.OllamaClient, "chat_json", return_value=pass2_resp
+                    ) as ol_p2_mock:
+                        with mock.patch.object(step2_llm_curator.OllamaClient, "unload_model") as unload_mock:
+                            with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                                res = step2_llm_curator.run_step2(cfg, step1_data, run_dir)
+
+            self.assertEqual(res["pass1_provider"], "deepseek")
+            self.assertEqual(res["selected_clips"][0]["viral_score"], 9.1)
+            ds_p1_mock.assert_called_once()
+            ol_p2_mock.assert_called_once()
+            p2_imgs = [
+                p for p in ol_p2_mock.call_args.kwargs["user_content"] if p.get("type") == "image_url"
+            ]
+            self.assertGreaterEqual(len(p2_imgs), 4)
+            unload_mock.assert_called_once()
+            release_mock.assert_called_once()
+            persisted = json.loads((run_dir / "step2_output.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["pass1_provider"], "deepseek")
+
+            # Case 2: DeepSeek Pass 1 fails -> falls back to Ollama for both Pass 1 and Pass 2
+            with mock.patch("step2_llm_curator.run_command", side_effect=fake_ffmpeg):
+                with mock.patch.object(
+                    step2_llm_curator.DeepSeekTextClient,
+                    "chat_json",
+                    side_effect=RuntimeError("DeepSeek timeout"),
+                ):
+                    with mock.patch.object(
+                        step2_llm_curator.OllamaClient,
+                        "chat_json",
+                        side_effect=[pass1_resp, pass2_resp],
+                    ) as ol_both_mock:
+                        with mock.patch.object(step2_llm_curator.OllamaClient, "unload_model") as unload_mock:
+                            with mock.patch("step2_llm_curator.release_cuda_memory") as release_mock:
+                                res_fb = step2_llm_curator.run_step2(cfg, step1_data, run_dir)
+
+            self.assertEqual(res_fb["pass1_provider"], "ollama")
+            self.assertEqual(ol_both_mock.call_count, 2)
             unload_mock.assert_called_once()
             release_mock.assert_called_once()
 
