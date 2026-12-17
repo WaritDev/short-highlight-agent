@@ -24,7 +24,8 @@ short-highlight-agent/
 ├── scripts/
 │   ├── setup_hermes_cron.sh         # Install SKILL.md & register 02:30 AM daily cron job (WSL2/Linux)
 │   ├── setup_windows_scheduler.ps1  # Native Windows 11 Task Scheduler setup for 02:30 AM daily
-│   └── calc_webcam_crop.py          # Helper to calculate obs_layout.webcam_crop x/y/w/h
+│   ├── calc_webcam_crop.py          # Helper to calculate obs_layout.webcam_crop x/y/w/h
+│   └── obs_highlight_marker.lua     # OBS Studio hotkey script for live point/range markers
 └── tests/
     └── test_pipeline.py             # Automated unit & end-to-end mocked pipeline tests
 ```
@@ -75,7 +76,29 @@ python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stre
 
 # Dry-run without sending Telegram or deleting files
 python main_pipeline.py --config config.yaml --dry-run
+
+# Supply a manual marker file alongside automatic spike + Quote Miner detection
+python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stream_test.mkv" --markers my_markers.txt --skip-lock-check
+
+# Fast markers-only mode (skips 2h full-stream Whisper/Quote Miner; processes only marked clips)
+python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stream_test.mkv" --markers-only --skip-lock-check
 ```
+
+### High-Accuracy 20–30m Dual-ASR + Semantic Quote Mining
+- **Stage 1 VAD-Batched Vocal Isolation (`stage1_vocal_isolation: "auto"`)**: When single-mix audio is detected, active Silero-VAD speech chunks are isolated via `htdemucs` + `-18 dBFS` RMS normalization before `faster-whisper` transcription.
+- **Semantic Quote Mining (`quote_mining.enabled: true`)**: Scans the full stream transcript via `deepseek-flash` to surface funny, witty, or storytelling quotes (`source="quote_miner"`) even when there is no loud dB spike.
+- **Step 2b Dual-ASR Fusion**: Selected clips are re-transcribed sequentially with `Vinxscribe/biodatlab-whisper-th-large-v3-faster` (Thai slang) and `large-v3` (English gaming callouts) at `beam_size=8`, then fused and proofread in Pass 3a/3b.
+
+### Manual Highlight Markers & OBS Hotkey Script
+Marker files are auto-discovered from `--markers <path>`, `<video>.txt`, `<video>_markers.txt`, or `<video_dir>/obs_markers.txt`, and are always force-included (`force_include=True`):
+```text
+# Range marker (exact start-end window)
+00:14:25-00:15:02 1v5 clutch on Ascent
+
+# Point marker (expands [-25s, +10s] around hotkey press)
+00:22:10 funny fail
+```
+- **OBS Hotkey Setup (`scripts/obs_highlight_marker.lua`)**: In OBS Studio, open **Tools → Scripts → `+`** and add `scripts/obs_highlight_marker.lua`, then bind **Highlight Agent: Mark Point** and **Highlight Agent: Toggle Range Start/End** under **Settings → Hotkeys**. It writes timestamps directly to `<recording_stem>_markers.txt` (falling back to `obs_markers.txt`).
 
 ---
 

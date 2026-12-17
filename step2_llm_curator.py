@@ -30,6 +30,7 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 5. **Human, Trendy, Payoff-First Thai Hook Titles (`hook_options`):** Base hooks directly on the REAL punchline, fail, clutch, or reaction happening inside the clip — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
 6. **Strict Scene Classification & Quality Filter (`scene_type`):** Classify EVERY clip's dominant visual context accurately as one of: `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, `agent_select_or_menu`, `loading_or_scoreboard`. Routine `agent_select_or_menu` and `loading_or_scoreboard` clips MUST be scored below `5.0` unless there is an unmistakable viral punchline or uncontrollable laughter. Prefer 1 genuinely great gameplay/reaction clip over 3 mediocre lobby/chat clips!
 7. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions).
+8. **Manual Markers & Quote Highlights:** Candidates tagged `force_include=True` (`MANUAL_MARKER`) MUST ALWAYS be selected in `selected_clips` (tightening boundaries slightly only if dead air > 1.5s, never dropping them). Candidates tagged `QUOTE_MINER` are funny/storytelling moments that may have calm audio — judge them on comedic/story payoff, not dB volume.
 
 ### OUTPUT FORMAT (STRICT JSON ONLY):
 Return a valid JSON object matching this exact schema. Do not include markdown fences or conversational text outside the JSON.
@@ -354,11 +355,21 @@ def _format_candidates_for_pass1(
             ", ".join(f"{c['time']:.1f}s ({c.get('messages', 0)} msgs)" for c in cand.get("chat_bursts", []))
             or "none"
         )
+        source_tag = str(cand.get("source") or "audio_spike")
+        extra_tags = [f"source={source_tag}"]
+        if cand.get("force_include"):
+            extra_tags.append("MANUAL_MARKER force_include=True (MUST SELECT)")
+        if cand.get("marker_note"):
+            extra_tags.append(f"marker_note={json.dumps(str(cand['marker_note']), ensure_ascii=False)}")
+        if cand.get("highlight_quote"):
+            extra_tags.append(f"highlight_quote={json.dumps(str(cand['highlight_quote']), ensure_ascii=False)}")
+        if cand.get("quote_reason"):
+            extra_tags.append(f"quote_reason={json.dumps(str(cand['quote_reason']), ensure_ascii=False)}")
         block = (
             f"### {cand['candidate_id']} | window={cand['start']:.2f}s..{cand['end']:.2f}s "
             f"(dur={cand['duration']:.1f}s) | peak_db={cand['peak_db']} dBFS "
             f"(+{cand['relative_db']} dB) | spike_score={cand['spike_score']} | "
-            f"obs_markers={markers_str} | chat_bursts={chat_str}\n"
+            f"{' | '.join(extra_tags)} | obs_markers={markers_str} | chat_bursts={chat_str}\n"
             + "\n".join(seg_lines)
         )
         blocks.append(block)
@@ -366,9 +377,10 @@ def _format_candidates_for_pass1(
     fb_section = f"{feedback_context}\n\n" if feedback_context else ""
     return (
         f"Analyze the following {len(candidates)} stream highlight candidates. "
-        f"Prioritize moments with clear comedic payoff, clutch intensity, or dramatic reaction; "
+        "ALWAYS include any candidate marked `force_include=True`. "
+        "Prioritize moments with clear comedic payoff, witty quotes (`QUOTE_MINER`), clutch intensity, or dramatic reaction; "
         "skip routine menu/lobby chatter or incoherent Whisper fragments. "
-        f"Select 1 to {max_pass1_clips} top viral moments, tighten start_time and end_time "
+        f"Select 1 to {max_pass1_clips} top viral moments (plus all force_include=True manual markers), tighten start_time and end_time "
         "to remove dead air > 0.4s, identify a 1.5-2.0s teaser_segment climax, draft 3 payoff-first Thai hook_options (<= 26 chars each), "
         "and generate edit_markers. Return STRICT JSON ONLY matching the schema.\n\n"
         + fb_section
@@ -654,7 +666,7 @@ def _normalize_clip(
     if scene_type in {"agent_select_or_menu", "loading_or_scoreboard"}:
         viral_score = min(viral_score, 4.6)
 
-    return {
+    out_clip: dict[str, Any] = {
         "clip_id": str(raw_clip.get("clip_id") or f"clip_{idx:02d}"),
         "viral_score": round(viral_score, 2),
         "category": category,
@@ -667,6 +679,12 @@ def _normalize_clip(
         "edit_markers": markers_clean,
         "corrected_segments": corrected_clean,
     }
+    if raw_clip.get("force_include"):
+        out_clip["force_include"] = True
+    for meta_key in ("source", "highlight_quote", "quote_reason", "marker_note"):
+        if raw_clip.get(meta_key):
+            out_clip[meta_key] = str(raw_clip[meta_key]).strip()
+    return out_clip
 
 
 def filter_verified_clips(
@@ -676,21 +694,26 @@ def filter_verified_clips(
     max_final_clips: int = 5,
     min_acceptable_score: float = 5.0,
 ) -> list[dict[str, Any]]:
-    """Keep clips >= min_viral_score, ensuring up to min_final_clips >= min_acceptable_score remain."""
+    """Keep force-included manual clips unconditionally plus top clips >= min_viral_score."""
     ranked = sorted(clips, key=lambda c: float(c.get("viral_score", 0.0)), reverse=True)
-    approved = [c for c in ranked if float(c.get("viral_score", 0.0)) >= min_viral_score]
+    force_clips = [c for c in ranked if bool(c.get("force_include"))]
+    normal_clips = [c for c in ranked if not bool(c.get("force_include"))]
 
-    if len(approved) < min_final_clips:
-        for clip in ranked:
-            if clip not in approved and float(clip.get("viral_score", 0.0)) >= min_acceptable_score:
-                approved.append(clip)
-            if len(approved) >= min_final_clips:
+    remaining_cap = max(0, max_final_clips - len(force_clips))
+    approved_normal = [c for c in normal_clips if float(c.get("viral_score", 0.0)) >= min_viral_score]
+
+    needed_normal = max(0, min_final_clips - len(force_clips))
+    if len(approved_normal) < needed_normal:
+        for clip in normal_clips:
+            if clip not in approved_normal and float(clip.get("viral_score", 0.0)) >= min_acceptable_score:
+                approved_normal.append(clip)
+            if len(approved_normal) >= needed_normal:
                 break
 
-    if not approved and ranked:
-        approved = [ranked[0]]
+    if not force_clips and not approved_normal and normal_clips:
+        approved_normal = [normal_clips[0]]
 
-    final = approved[:max_final_clips]
+    final = force_clips + approved_normal[:remaining_cap]
     for idx, clip in enumerate(final, start=1):
         clip["clip_id"] = f"clip_{idx:02d}"
     return final
@@ -845,6 +868,17 @@ def _build_clip_anchor_segments(
             continue
 
         conf = _extract_segment_confidence(s, low_thresh)
+        sec_text = str(s.get("secondary_text") or "").strip()
+        sec_prob_raw = s.get("secondary_avg_prob")
+        try:
+            sec_prob = round(clamp(float(sec_prob_raw), 0.0, 1.0), 3) if sec_prob_raw is not None else None
+        except (TypeError, ValueError):
+            sec_prob = None
+        eff_prob = (
+            max(conf["avg_prob"], sec_prob)
+            if (sec_text and sec_prob is not None)
+            else conf["avg_prob"]
+        )
         anchored.append(
             {
                 "id": len(anchored),
@@ -852,6 +886,9 @@ def _build_clip_anchor_segments(
                 "end": clamped_end,
                 "raw_text": raw_text,
                 "pass2_text": "",
+                "secondary_text": sec_text,
+                "secondary_avg_prob": sec_prob,
+                "effective_prob": eff_prob,
                 **conf,
             }
         )
@@ -878,6 +915,9 @@ def _build_clip_anchor_segments(
                     "end": clamped_end,
                     "raw_text": str(s["text"]).strip(),
                     "pass2_text": "",
+                    "secondary_text": "",
+                    "secondary_avg_prob": None,
+                    "effective_prob": 1.0,
                     "avg_prob": 1.0,
                     "min_prob": 1.0,
                     "low_conf": False,
@@ -1017,17 +1057,31 @@ def _build_pass3a_messages(
     glossary_hint = _format_glossary_hint(verify_cfg)
 
     line_rows: list[str] = []
+    has_dual_asr = any(bool(s.get("secondary_text")) for s in anchor_segs)
     for s in anchor_segs:
+        eff_prob = float(s.get("effective_prob", s["avg_prob"]))
         tags = [f"conf={s['avg_prob']:.2f}"]
         if s["detected_language"]:
             tags.append(f"lang={s['detected_language']}")
-        if s["avg_prob"] < noise_thresh:
+        if eff_prob < noise_thresh:
             tags.append("NOISE_GUARD")
         elif s["low_conf"]:
             lw = f"[{','.join(s['low_words'])}]" if s["low_words"] else ""
             tags.append(f"LOW_CONF{lw}")
-        row = f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) raw={json.dumps(s['raw_text'], ensure_ascii=False)}"
-        if s["pass2_text"] and s["avg_prob"] >= noise_thresh:
+        if s.get("secondary_text"):
+            sec_conf = (
+                f"{float(s['secondary_avg_prob']):.2f}"
+                if s.get("secondary_avg_prob") is not None
+                else "n/a"
+            )
+            row = (
+                f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) "
+                f"primary_th={json.dumps(s['raw_text'], ensure_ascii=False)} | "
+                f"secondary_bi={json.dumps(s['secondary_text'], ensure_ascii=False)} (conf={sec_conf})"
+            )
+        else:
+            row = f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) raw={json.dumps(s['raw_text'], ensure_ascii=False)}"
+        if s["pass2_text"] and eff_prob >= noise_thresh:
             row += f" | pass2_draft={json.dumps(s['pass2_text'], ensure_ascii=False)}"
         line_rows.append(row)
 
@@ -1036,6 +1090,14 @@ def _build_pass3a_messages(
         for m in (clip.get("edit_markers") or [])
         if isinstance(m, dict) and m.get("note")
     )
+    dual_rule = (
+        "1b. Dual-ASR Fusion: When `secondary_bi` (Whisper large-v3) appears alongside `primary_th` (Thonburian), "
+        "fuse both! Keep `primary_th` for Thai grammar/casual slang and use `secondary_bi` to decode English gaming callouts "
+        "and alternative phonetics (e.g. '3 ลิงก์' + '3 left' -> '3 left', 'สมองผิด' + 'สมบูรณ์ปิดตัวเอง' -> 'สโมคปิดตัวเอง', "
+        "'ลีลิ่งคท์' -> 'reloading', '20 โรบัค' -> '20 Robux').\n"
+        if has_dual_asr
+        else ""
+    )
     sys_msg = (
         "You are a Thai+English gaming & variety livestream subtitle repair specialist (Pass 3a).\n"
         "Your job is to reconstruct the exact spoken words from Whisper ASR transcripts without inventing dialogue.\n"
@@ -1043,6 +1105,7 @@ def _build_pass3a_messages(
         "1. Repair Thai-phonetic gaming loanwords & Whisper mishearings back to crisp Thai+English gaming slang "
         "(e.g. 'โรบัค'/'โลบัค'->'Robux', 'แวลอแรนต์'->'Valorant', 'ฟ้าวล้าค์'->'ฟลอว์เลส', 'STEEM'->'สตรีม', "
         "'โอนไลฟ์'->'ออนไลฟ์', 'บรู'->'โบร', 'อัตติ'->'อัลติ', 'งโหด'->'โหด', 'BRO ค'->'โบร'; keep ฟลอว์เลส/คลัทช์/สไปค์/อัลติ clean).\n"
+        f"{dual_rule}"
         "2. NOISE_GUARD (avg_prob < 0.20): NEVER invent, guess, or fabricate Thai dialogue or profanity out of ultra-low-confidence noise "
         "(e.g. never turn 'nice' or unintelligible fragments into guessed Thai sentences). Preserve raw phrasing cleanly.\n"
         "3. Preserve natural Thai spoken particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, เนี่ย, ดิ, ป่ะ, ว่ะ, เว้ย, โคตร, จัด).\n"
@@ -1094,7 +1157,8 @@ def _build_pass3b_messages(
     rows: list[str] = []
     for s in anchor_segs:
         cand = pass3a_texts.get(s["id"], s["raw_text"])
-        if s["avg_prob"] < noise_thresh:
+        eff_prob = float(s.get("effective_prob", s["avg_prob"]))
+        if eff_prob < noise_thresh:
             conf_tag = "NOISE_GUARD"
         elif s["avg_prob"] >= high_thresh and not s["low_conf"]:
             conf_tag = "HIGH_CONF"
@@ -1102,9 +1166,14 @@ def _build_pass3b_messages(
             conf_tag = "LOW_CONF"
         else:
             conf_tag = "MED_CONF"
+        sec_part = (
+            f" | secondary_bi={json.dumps(s['secondary_text'], ensure_ascii=False)}"
+            if s.get("secondary_text")
+            else ""
+        )
         rows.append(
             f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, conf={s['avg_prob']:.2f} {conf_tag}) "
-            f"raw={json.dumps(s['raw_text'], ensure_ascii=False)} | "
+            f"raw={json.dumps(s['raw_text'], ensure_ascii=False)}{sec_part} | "
             f"draft={json.dumps(cand, ensure_ascii=False)}"
         )
 
@@ -1214,14 +1283,15 @@ def _verify_single_clip_subtitles(
     # Validate Pass 3a candidates against raw text before feeding Pass 3b
     stage_a_texts: dict[int, str] = {}
     for s in anchor_segs:
+        eff_prob = float(s.get("effective_prob", s["avg_prob"]))
         raw_norm = _normalize_subtitle_text(s["raw_text"]) or s["raw_text"]
         baseline = (
             s["pass2_text"]
-            if (s["pass2_text"] and s["avg_prob"] >= noise_thresh)
+            if (s["pass2_text"] and eff_prob >= noise_thresh)
             else raw_norm
         )
         cand = _normalize_subtitle_text(pass3a_map.get(s["id"], baseline))
-        if not _is_valid_pass3_candidate(s["raw_text"], cand, s["avg_prob"], max_ratio, noise_thresh):
+        if not _is_valid_pass3_candidate(s["raw_text"], cand, eff_prob, max_ratio, noise_thresh):
             cand = _normalize_subtitle_text(baseline) or raw_norm
         stage_a_texts[s["id"]] = cand
 
@@ -1247,12 +1317,13 @@ def _verify_single_clip_subtitles(
     final_segments: list[dict[str, Any]] = []
     lines_modified = 0
     for s in anchor_segs:
+        eff_prob = float(s.get("effective_prob", s["avg_prob"]))
         stage_a = stage_a_texts[s["id"]]
         raw_norm = _normalize_subtitle_text(s["raw_text"]) or s["raw_text"]
         chosen = stage_a
         if s["id"] in pass3b_map:
             cand_b = _normalize_subtitle_text(pass3b_map[s["id"]])
-            if _is_valid_pass3_candidate(s["raw_text"], cand_b, s["avg_prob"], max_ratio, noise_thresh):
+            if _is_valid_pass3_candidate(s["raw_text"], cand_b, eff_prob, max_ratio, noise_thresh):
                 chosen = cand_b
         if chosen != raw_norm:
             lines_modified += 1
@@ -1464,6 +1535,322 @@ def refine_curated_clips_transcripts(
     )
 
 
+def _interval_overlap_ratio(a_start: float, a_end: float, b_start: float, b_end: float) -> float:
+    inter = max(0.0, min(a_end, b_end) - max(a_start, b_start))
+    if inter <= 0.0:
+        return 0.0
+    min_len = min(a_end - a_start, b_end - b_start)
+    return inter / min_len if min_len > 0.0 else 0.0
+
+
+def _is_trivial_quote_segment(seg: dict[str, Any]) -> bool:
+    text = str(seg.get("text", "")).strip()
+    if not text or _is_combining_only(text):
+        return True
+    if len(text) <= 1 and not text.isascii():
+        return True
+    avg_p = seg.get("avg_prob")
+    if avg_p is not None:
+        try:
+            if float(avg_p) < 0.08 and len(text) <= 3:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _batch_transcript_for_quotes(
+    segments: list[dict[str, Any]],
+    batch_window_seconds: float = 900.0,
+    max_segs_per_batch: int = 150,
+) -> list[list[dict[str, Any]]]:
+    """Group non-trivial transcript segments into contiguous time/size-bounded batches."""
+    clean = [s for s in segments if isinstance(s, dict) and not _is_trivial_quote_segment(s)]
+    if not clean:
+        return []
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_start = float(clean[0].get("start", 0.0))
+    for seg in clean:
+        s_start = float(seg.get("start", 0.0))
+        if cur and (
+            (s_start - cur_start) >= batch_window_seconds
+            or len(cur) >= max_segs_per_batch
+        ):
+            batches.append(cur)
+            cur = []
+            cur_start = s_start
+        cur.append(seg)
+    if cur:
+        batches.append(cur)
+    return batches
+
+
+def _snap_quote_window(
+    q_start: float,
+    q_end: float,
+    segments: list[dict[str, Any]],
+    video_duration: float,
+    min_sec: float = 25.0,
+    max_sec: float = 65.0,
+) -> tuple[float, float]:
+    """Snap an LLM-proposed quote span to transcript boundaries within [min_sec, max_sec]."""
+    max_dur = max(
+        video_duration,
+        max((float(s.get("end", 0.0)) for s in segments), default=0.0),
+        q_end,
+    )
+    if max_dur <= 5.0:
+        return round(max(0.0, q_start), 3), round(max(q_start + 1.0, q_end), 3)
+
+    mid = (q_start + q_end) / 2.0
+    s0 = clamp(q_start, 0.0, max(0.0, max_dur - 5.0))
+    e0 = clamp(q_end, s0 + 5.0, max_dur)
+    if (e0 - s0) < min_sec:
+        half = min_sec / 2.0
+        s0 = clamp(mid - half, 0.0, max(0.0, max_dur - min_sec))
+        e0 = clamp(s0 + min_sec, s0 + 5.0, max_dur)
+    elif (e0 - s0) > max_sec:
+        half = max_sec / 2.0
+        s0 = clamp(mid - half, 0.0, max(0.0, max_dur - max_sec))
+        e0 = clamp(s0 + max_sec, s0 + 5.0, max_dur)
+
+    overlapping = [s for s in segments if float(s["end"]) > s0 and float(s["start"]) < e0]
+    if overlapping:
+        snapped_s = max(0.0, float(overlapping[0]["start"]) - 0.35)
+        snapped_e = min(max_dur, float(overlapping[-1]["end"]) + 0.35)
+        if 15.0 <= (snapped_e - snapped_s) <= max_sec:
+            s0, e0 = snapped_s, snapped_e
+    return round(s0, 3), round(e0, 3)
+
+
+def mine_quote_candidates(
+    config: dict[str, Any],
+    step1_data: dict[str, Any],
+    run_dir: Path | None = None,
+    client: Any = None,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Scan full-stream transcripts for witty/funny/storytelling quotes outside dB spikes."""
+    quote_cfg = config.get("quote_mining") or {}
+    if not bool(quote_cfg.get("enabled", True)) or bool(step1_data.get("markers_only")):
+        return step1_data
+
+    transcript_segments = step1_data.get("transcript_segments") or []
+    if not transcript_segments:
+        return step1_data
+
+    ollama_cfg = config.get("ollama", {})
+    whisper_cfg = config.get("whisper", {})
+    max_quote_cands = max(0, int(quote_cfg.get("max_quote_candidates", 8)))
+    if max_quote_cands == 0:
+        return step1_data
+
+    batch_win = float(quote_cfg.get("batch_window_seconds", 900.0))
+    min_sec = float(quote_cfg.get("min_clip_seconds", whisper_cfg.get("min_clip_seconds", 25.0)))
+    max_sec = float(quote_cfg.get("max_clip_seconds", 65.0))
+    batches = _batch_transcript_for_quotes(transcript_segments, batch_window_seconds=batch_win)
+    if not batches:
+        return step1_data
+
+    fallback_factory = None
+    if client is not None:
+        active_llm: Any = client
+        used_local_ollama = isinstance(client, OllamaClient) or not isinstance(client, DeepSeekTextClient)
+    else:
+        ds_client = _make_deepseek_client(
+            config=config,
+            use_flag="use_for_quote_mining",
+            default_use=True,
+            temperature=0.2,
+            logger=logger,
+        )
+        if ds_client is not None:
+            active_llm = ds_client
+            fallback_factory = lambda: _make_ollama_pass3_client(ollama_cfg, {}, logger=logger)
+            used_local_ollama = False
+        else:
+            active_llm = _make_ollama_pass3_client(ollama_cfg, {}, logger=logger)
+            used_local_ollama = True
+
+    sys_msg = (
+        "You are an expert Thai gaming & variety short-form editor hunting for QUOTE/SENTENCE-DRIVEN viral moments "
+        "(funny jokes, witty banter, relatable storytelling, savage roasts, absurd misunderstandings) "
+        "that do NOT rely on loud screaming/dB spikes.\n"
+        f"From the timestamped transcript batch, pick 1 to 2 BEST standalone {int(min_sec)}-{int(max_sec)}s quote highlights.\n"
+        "Skip routine callouts ('ซ้าย', 'ขวา', 'หนึ่งตัว') or incoherent fragments.\n"
+        'Return STRICT JSON ONLY: {"quote_candidates": [{"start": 100.0, "end": 140.0, "quote_score": 8.5, '
+        '"category": "chat_banter | storytelling | funny_fail", "hook_quote": "short quote <= 26 chars", "reason": "why engaging"}]}.'
+    )
+
+    existing_cands = list(step1_data.get("candidates") or [])
+    spikes = step1_data.get("spikes") or []
+    obs_markers = step1_data.get("obs_markers") or []
+    media_info = step1_data.get("media_info") or {}
+    video_duration = float(media_info.get("duration", 0.0))
+    baseline_db = float(step1_data.get("baseline_db", -35.0))
+
+    raw_quotes: list[dict[str, Any]] = []
+    switched_to_fallback = False
+    try:
+        for b_idx, batch in enumerate(batches, start=1):
+            lines = "\n".join(
+                f"[{float(s['start']):.2f}-{float(s['end']):.2f}] {str(s['text']).strip()}"
+                for s in batch
+            )
+            usr_msg = (
+                f"Batch {b_idx}/{len(batches)} "
+                f"({float(batch[0]['start']):.1f}s..{float(batch[-1]['end']):.1f}s):\n{lines}"
+            )
+            try:
+                resp = _call_chat_json(active_llm, sys_msg, usr_msg, temperature=0.2)
+            except Exception as exc:
+                if fallback_factory is not None and not switched_to_fallback:
+                    if logger:
+                        logger.warning("DeepSeek Quote Miner failed (%s); falling back to local Ollama.", exc)
+                    active_llm = fallback_factory()
+                    switched_to_fallback = True
+                    used_local_ollama = True
+                    try:
+                        resp = _call_chat_json(active_llm, sys_msg, usr_msg, temperature=0.2)
+                    except Exception as fb_exc:
+                        if logger:
+                            logger.warning("Quote Miner fallback batch %d failed (%s); skipping batch.", b_idx, fb_exc)
+                        continue
+                else:
+                    if logger:
+                        logger.warning("Quote Miner batch %d failed (%s); skipping batch.", b_idx, exc)
+                    continue
+
+            for item in resp.get("quote_candidates") or []:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    qs = float(item.get("start", 0.0))
+                    qe = float(item.get("end", 0.0))
+                    q_score = clamp(float(item.get("quote_score", 7.2)), 1.0, 10.0)
+                except (TypeError, ValueError):
+                    continue
+                if qe <= qs:
+                    continue
+                snapped_s, snapped_e = _snap_quote_window(
+                    qs, qe, transcript_segments, video_duration, min_sec=min_sec, max_sec=max_sec
+                )
+                segs_in_win = [
+                    s for s in transcript_segments
+                    if float(s.get("end", 0.0)) > snapped_s and float(s.get("start", 0.0)) < snapped_e and str(s.get("text", "")).strip()
+                ]
+                if not segs_in_win:
+                    continue
+                raw_quotes.append(
+                    {
+                        "start": snapped_s,
+                        "end": snapped_e,
+                        "quote_score": round(q_score, 2),
+                        "hook_quote": _normalize_subtitle_text(str(item.get("hook_quote", ""))),
+                        "quote_reason": str(item.get("reason", "")).strip(),
+                        "category": str(item.get("category", "chat_banter")).strip(),
+                        "segments": segs_in_win,
+                    }
+                )
+    finally:
+        if used_local_ollama:
+            if bool(ollama_cfg.get("unload_after_use", True)):
+                active_llm.unload_model()
+            release_cuda_memory(logger=logger)
+
+    raw_quotes.sort(key=lambda q: q["quote_score"], reverse=True)
+    kept_quotes: list[dict[str, Any]] = []
+    for q in raw_quotes:
+        qs, qe = q["start"], q["end"]
+        if any(_interval_overlap_ratio(qs, qe, c["start"], c["end"]) > 0.45 for c in existing_cands):
+            continue
+        if any(_interval_overlap_ratio(qs, qe, k["start"], k["end"]) > 0.45 for k in kept_quotes):
+            continue
+
+        matching_spikes = [sp for sp in spikes if qs <= float(sp.get("time", -1.0)) <= qe]
+        matching_markers = [mk for mk in obs_markers if qs <= float(mk.get("time", -1.0)) <= qe]
+        peak_db = max((float(sp.get("db", baseline_db)) for sp in matching_spikes), default=baseline_db)
+        kept_quotes.append(
+            {
+                "start": qs,
+                "end": qe,
+                "duration": round(qe - qs, 3),
+                "peak_db": round(peak_db, 2),
+                "relative_db": round(peak_db - baseline_db, 2),
+                "spike_score": round(max(12.0, q["quote_score"] * 2.2), 2),
+                "spike_count": len(matching_spikes),
+                "obs_markers": matching_markers,
+                "chat_bursts": [],
+                "transcript_text": " ".join(str(s["text"]).strip() for s in q["segments"]).strip(),
+                "segments": q["segments"],
+                "source": "quote_miner",
+                "force_include": False,
+                "highlight_quote": q["hook_quote"],
+                "quote_reason": q["quote_reason"],
+                "quote_score": q["quote_score"],
+            }
+        )
+        if len(kept_quotes) >= max_quote_cands:
+            break
+
+    if kept_quotes:
+        manual_cands = [c for c in existing_cands if bool(c.get("force_include"))]
+        other_cands = [c for c in existing_cands if not bool(c.get("force_include"))]
+        merged = manual_cands + other_cands + kept_quotes
+        for idx, cand in enumerate(merged, start=1):
+            cand["candidate_id"] = f"cand_{idx:02d}"
+        step1_data["candidates"] = merged
+        if logger:
+            logger.info(
+                "Quote Miner added %d deduplicated quote candidates (total=%d).",
+                len(kept_quotes),
+                len(merged),
+            )
+        if run_dir is not None:
+            step1_json = run_dir / "step1_output.json"
+            if step1_json.exists():
+                try:
+                    step1_json.write_text(
+                        json.dumps(step1_data, indent=2, ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                except Exception as exc:
+                    if logger:
+                        logger.warning("Could not persist quote candidates to %s: %s", step1_json, exc)
+    return step1_data
+
+
+def _propagate_candidate_metadata(
+    clip: dict[str, Any],
+    candidates: list[dict[str, Any]],
+) -> None:
+    """Attach source/force_include/quote/marker metadata from best matching Step 1 candidate."""
+    cs, ce = float(clip["start_time"]), float(clip["end_time"])
+    best_cand: dict[str, Any] | None = None
+    best_ov = 0.0
+    for cand in candidates:
+        ov = _interval_overlap_ratio(cs, ce, float(cand["start"]), float(cand["end"]))
+        if ov > best_ov:
+            best_ov = ov
+            best_cand = cand
+    if best_cand is not None and best_ov >= 0.35:
+        if best_cand.get("force_include"):
+            clip["force_include"] = True
+        for key in ("source", "highlight_quote", "quote_reason", "marker_note"):
+            if not clip.get(key) and best_cand.get(key):
+                clip[key] = str(best_cand[key]).strip()
+
+
+def _copy_clip_metadata(src: dict[str, Any], dst: dict[str, Any]) -> None:
+    """Preserve force_include and provenance metadata across Pass 1 -> Pass 2 normalization."""
+    if src.get("force_include"):
+        dst["force_include"] = True
+    for key in ("source", "highlight_quote", "quote_reason", "marker_note"):
+        if not dst.get(key) and src.get(key):
+            dst[key] = str(src[key]).strip()
+
+
 def run_step2(
     config: dict[str, Any],
     step1_data: dict[str, Any],
@@ -1560,7 +1947,37 @@ def run_step2(
         for idx, raw_clip in enumerate(pass1_selected_raw[:max_pass1], start=1):
             norm = _normalize_clip(raw_clip, idx, video_duration, transcript_segments, spikes)
             if norm is not None:
+                _propagate_candidate_metadata(norm, candidates)
                 pass1_clips.append(norm)
+
+        # Ensure every force_include=True manual marker candidate enters Pass 2 even if omitted by Pass 1
+        for cand in candidates:
+            if not bool(cand.get("force_include")):
+                continue
+            cs, ce = float(cand["start"]), float(cand["end"])
+            if any(_interval_overlap_ratio(cs, ce, float(d["start_time"]), float(d["end_time"])) >= 0.40 for d in pass1_clips):
+                continue
+            note_hint = str(cand.get("marker_note") or "").strip()
+            synth_raw = {
+                "clip_id": f"clip_{len(pass1_clips) + 1:02d}",
+                "viral_score": 8.5,
+                "category": "chat_banter",
+                "scene_type": "active_gameplay",
+                "start_time": cs,
+                "end_time": ce,
+                "hook_options": [note_hint[:26] if note_hint else "ช็อตนี้ห้ามพลาด!"],
+                "caption_and_hashtags": f"{note_hint} #Shorts #Gaming" if note_hint else "#ไฮไลท์เกม #Shorts",
+                "edit_markers": [{"timestamp": round((cs + ce) / 2.0, 3), "type": "ZOOM_IN_120", "note": note_hint or "Manual marker"}],
+                "corrected_segments": cand.get("segments") or [],
+                "force_include": True,
+                "source": cand.get("source", "manual_marker"),
+                "marker_note": note_hint,
+            }
+            synth_norm = _normalize_clip(
+                synth_raw, len(pass1_clips) + 1, video_duration, transcript_segments, spikes
+            )
+            if synth_norm is not None:
+                pass1_clips.append(synth_norm)
 
         if not pass1_clips:
             raise ValueError("Pass 1 returned no valid clips matching the required schema.")
@@ -1602,6 +2019,7 @@ def run_step2(
                         p2_list[0], idx, video_duration, transcript_segments, spikes
                     )
                     if verified is not None:
+                        _copy_clip_metadata(draft, verified)
                         bias = float(category_bias.get(verified.get("category", ""), 0.0))
                         if bias and verified.get("scene_type") not in {"agent_select_or_menu", "loading_or_scoreboard"}:
                             verified["viral_score"] = round(clamp(float(verified["viral_score"]) + bias, 1.0, 10.0), 2)
@@ -1660,6 +2078,7 @@ def main() -> None:
     logger = setup_logger("step2_llm_curator", cfg["resolved_paths"].get("log_dir"))
     run_dir = Path(args.run_dir)
     step1_data = json.loads((run_dir / "step1_output.json").read_text(encoding="utf-8"))
+    step1_data = mine_quote_candidates(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
     step2_out = run_step2(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
     verify_and_proofread_subtitles(
         config=cfg,

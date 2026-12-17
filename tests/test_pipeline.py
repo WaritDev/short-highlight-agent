@@ -1689,6 +1689,326 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             unload_mock.assert_called_once()
             release_mock.assert_called_once()
 
+    def test_stage1_vad_demucs_dual_asr_alignment_and_fusion(self) -> None:
+        import numpy as np  # type: ignore
+
+        # 1. VAD batch merging & single-mix gating
+        self.assertTrue(
+            step1_audio_transcribe._should_isolate_stage1_vocals(
+                {"stage1_vocal_isolation": "auto"}, {"mic_audio_order": 1, "game_audio_order": None}
+            )
+        )
+        self.assertFalse(
+            step1_audio_transcribe._should_isolate_stage1_vocals(
+                {"stage1_vocal_isolation": "auto"}, {"mic_audio_order": 1, "game_audio_order": 2}
+            )
+        )
+        batches = step1_audio_transcribe._merge_vad_batches(
+            [{"start": 0, "end": 16000}, {"start": 24000, "end": 48000}, {"start": 200000, "end": 220000}],
+            max_gap_samples=24000,
+            max_batch_samples=160000,
+        )
+        self.assertEqual(batches, [(0, 48000), (200000, 220000)])
+
+        # 2. isolate_vocals_demucs_vad with mocked Demucs & Silero VAD
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            wav_p = tmp / "mic.wav"
+            sr = 16000
+            samples = (0.02 * np.sin(2 * np.pi * 300 * np.linspace(0, 2.0, sr * 2, endpoint=False)) * 32767.0).astype(
+                np.int16
+            )
+            import wave
+
+            with wave.open(str(wav_p), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr)
+                wf.writeframes(samples.tobytes())
+
+            import torch  # type: ignore
+
+            class FakeSep:
+                samplerate = 16000
+
+                def separate_tensor(self, stereo):
+                    return None, {"vocals": stereo * 0.8}
+
+            fake_demucs_mod = types.SimpleNamespace(api=types.SimpleNamespace(Separator=lambda **kw: FakeSep()))
+            fake_vad_mod = types.SimpleNamespace(
+                VadOptions=lambda **kw: kw,
+                get_speech_timestamps=lambda audio, opts, sampling_rate=16000: [{"start": 1600, "end": 24000}],
+            )
+            with mock.patch.dict(sys.modules, {"demucs": fake_demucs_mod, "demucs.api": fake_demucs_mod.api, "faster_whisper.vad": fake_vad_mod}):
+                with mock.patch("step1_audio_transcribe.release_cuda_memory") as rel_mock:
+                    out_audio, stats = step1_audio_transcribe.isolate_vocals_demucs_vad(wav_p, sample_rate=sr)
+
+            self.assertIsNotNone(out_audio)
+            self.assertEqual(len(out_audio), sr * 2)
+            self.assertEqual(stats["batches"], 1)
+            self.assertEqual(float(np.max(np.abs(out_audio[:1600]))), 0.0)
+            self.assertGreater(float(np.max(np.abs(out_audio[1600:24000]))), 0.05)
+            rel_mock.assert_called_once()
+            _ = torch
+
+        # 3. Dual-ASR secondary alignment metadata + Pass 3a fusion + NOISE_GUARD
+        primary = [
+            {"start": 10.0, "end": 12.0, "text": "3 ลิงก์", "avg_prob": 0.72, "words": []},
+            {"start": 12.5, "end": 15.0, "text": "ไอเจ็ตมันสมองผิดตัวเอง", "avg_prob": 0.65, "words": []},
+            {"start": 15.5, "end": 17.0, "text": "uh", "avg_prob": 0.08, "words": []},
+        ]
+        secondary = [
+            {"start": 10.1, "end": 11.9, "text": "3 left", "avg_prob": 0.88},
+            {"start": 12.4, "end": 14.9, "text": "ไอ้เจ๊ มันสมบูรณ์ปิดตัวเอง", "avg_prob": 0.79},
+            {"start": 15.6, "end": 16.9, "text": "hmm", "avg_prob": 0.11},
+        ]
+        attached = step1_audio_transcribe.attach_secondary_asr_metadata(primary, secondary)
+        self.assertEqual(attached[0]["secondary_text"], "3 left")
+        self.assertAlmostEqual(attached[0]["secondary_avg_prob"], 0.88)
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = _make_test_config(Path(td))
+            cfg["deepseek"] = {"enabled": True, "use_for_pass3": True, "api_key": "ds-test", "disable_thinking": True}
+            clips = [
+                {
+                    "clip_id": "clip_01",
+                    "start_time": 10.0,
+                    "end_time": 17.0,
+                    "hook_options": ["ช็อตนี้ฮาจัด"],
+                    "corrected_segments": [],
+                }
+            ]
+            seen_prompts: list[str] = []
+
+            def fake_ds_chat(self_client, system_prompt, user_content, temperature=None):
+                seen_prompts.append(system_prompt + "\n" + str(user_content))
+                if len(seen_prompts) == 1:
+                    return {
+                        "repairs": [
+                            {"id": 0, "text": "3 left"},
+                            {"id": 1, "text": "ไอ้ Jett มันสโมคปิดตัวเอง"},
+                            {"id": 2, "text": "ประโยคมั่วที่แต่งขึ้นมาเองยาวมาก"},
+                        ],
+                        "hook_options": ["ไอ้ Jett สโมคปิดตัวเอง 😂"],
+                    }
+                return {
+                    "verified_lines": [
+                        {"id": 0, "text": "3 left"},
+                        {"id": 1, "text": "ไอ้ Jett มันสโมคปิดตัวเอง"},
+                        {"id": 2, "text": "ประโยคมั่วที่แต่งขึ้นมาเอง"},
+                    ],
+                    "hook_options": ["ไอ้ Jett สโมคปิดตัวเอง 😂"],
+                }
+
+            with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", new=fake_ds_chat):
+                verified = step2_llm_curator.verify_and_proofread_subtitles(cfg, clips, attached)
+
+            self.assertIn("primary_th=", seen_prompts[0])
+            self.assertIn("secondary_bi=", seen_prompts[0])
+            self.assertIn("Dual-ASR Fusion", seen_prompts[0])
+            self.assertEqual(verified[0]["corrected_segments"][0]["text"], "3 left")
+            self.assertEqual(verified[0]["corrected_segments"][1]["text"], "ไอ้ Jett มันสโมคปิดตัวเอง")
+            # Both primary (0.08) and secondary (0.11) < 0.20 -> NOISE_GUARD blocks fabricated Thai line
+            self.assertEqual(verified[0]["corrected_segments"][2]["text"], "uh")
+
+    def test_quote_miner_manual_markers_force_include_and_cli_markers_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            cfg["deepseek"] = {"enabled": True, "use_for_quote_mining": True, "api_key": "ds-key"}
+            cfg["quote_mining"] = {"enabled": True, "max_quote_candidates": 2, "batch_window_seconds": 900.0}
+            run_dir = cfg["resolved_paths"]["workspace_dir"] / "run_qm"
+            run_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Manual range + point marker parsing (00:14:25-00:15:02 and 00:22:10)
+            vid_path = cfg["resolved_paths"]["raw_videos_dir"] / "stream_m.mkv"
+            vid_path.write_bytes(b"VID")
+            marker_file = tmp / "my_markers.txt"
+            marker_file.write_text(
+                "00:14:25-00:15:02 Boss fight clutch\n00:22:10 Funny reaction\n",
+                encoding="utf-8",
+            )
+            markers = step1_audio_transcribe.load_obs_markers(vid_path, explicit_markers_path=marker_file)
+            self.assertEqual(len(markers), 2)
+            self.assertEqual(markers[0]["kind"], "range")
+            self.assertAlmostEqual(markers[0]["start"], 865.0)
+            self.assertAlmostEqual(markers[0]["end"], 902.0)
+            self.assertTrue(markers[0]["force_include"])
+            self.assertEqual(markers[1]["kind"], "point")
+            self.assertAlmostEqual(markers[1]["time"], 1330.0)
+            self.assertTrue(markers[1]["force_include"])
+
+            # Pinning manual candidates ahead of auto cap in build_candidate_windows
+            t_segs = [
+                {"start": 100.0, "end": 135.0, "text": "spike chatter " * 5, "words": []},
+                {"start": 870.0, "end": 895.0, "text": "ตีบอสเลยโบร", "words": []},
+                {"start": 1310.0, "end": 1335.0, "text": "ฮ่าๆๆ โดนแกงจัด", "words": []},
+                {"start": 2000.0, "end": 2035.0, "text": "เดี๋ยวบอก AI ไปก่อน ตลกจัด", "words": []},
+                {"start": 3000.0, "end": 3035.0, "text": "สแปมโหดจังไหมเพื่อน", "words": []},
+            ]
+            cands = step1_audio_transcribe.build_candidate_windows(
+                transcript_segments=t_segs,
+                spike_result={"baseline_db": -35.0, "window_seconds": 0.5, "db_series": [], "spikes": [{"time": 115.0, "prominence": 20.0}]},
+                video_duration=3500.0,
+                obs_markers=markers,
+                min_candidates=2,
+                max_candidates=2,
+            )
+            self.assertTrue(all(c["force_include"] for c in cands[:2]))
+
+            # 2. mine_quote_candidates deduplicates overlap with existing candidate & pins force_include upfront
+            step1_data = {
+                "run_id": "run_qm",
+                "media_info": {"video_path": str(vid_path), "filename": vid_path.name, "duration": 3500.0},
+                "baseline_db": -35.0,
+                "spikes": [],
+                "obs_markers": markers,
+                "transcript_segments": t_segs,
+                "candidates": cands,
+            }
+            (run_dir / "step1_output.json").write_text(json.dumps(step1_data, ensure_ascii=False), encoding="utf-8")
+
+            quote_resp = {
+                "quote_candidates": [
+                    # Overlaps manual range 865..902 -> should be deduplicated out
+                    {"start": 866.0, "end": 900.0, "quote_score": 9.5, "hook_quote": "ซ้ำมาร์กเกอร์"},
+                    # Unique quote #1
+                    {"start": 2000.0, "end": 2035.0, "quote_score": 8.4, "hook_quote": "เดี๋ยวบอก AI ไปก่อน", "reason": "meta joke"},
+                    # Overlaps unique quote #1 -> deduplicated
+                    {"start": 2002.0, "end": 2034.0, "quote_score": 8.1, "hook_quote": "ซ้ำโควตแรก"},
+                    # Unique quote #2
+                    {"start": 3000.0, "end": 3035.0, "quote_score": 7.9, "hook_quote": "สแปมโหดจังไหม", "reason": "banter"},
+                ]
+            }
+            with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", return_value=quote_resp):
+                updated_s1 = step2_llm_curator.mine_quote_candidates(cfg, step1_data, run_dir=run_dir)
+
+            sources = [c["source"] for c in updated_s1["candidates"]]
+            self.assertEqual(sources[:2], ["manual_marker", "manual_marker"])
+            self.assertEqual(sources.count("quote_miner"), 2)
+            self.assertEqual(updated_s1["candidates"][2]["highlight_quote"], "เดี๋ยวบอก AI ไปก่อน")
+
+            # 3. force_include retention in run_step2 (even when omitted by Pass 1) & filter_verified_clips
+            kept = step2_llm_curator.filter_verified_clips(
+                [
+                    {"clip_id": "a", "viral_score": 9.0, "force_include": False},
+                    {"clip_id": "b", "viral_score": 8.5, "force_include": False},
+                    {"clip_id": "c", "viral_score": 3.2, "force_include": True, "source": "manual_marker"},
+                ],
+                min_viral_score=7.0,
+                min_final_clips=1,
+                max_final_clips=2,
+            )
+            self.assertTrue(any(c.get("force_include") and c["viral_score"] == 3.2 for c in kept))
+            self.assertEqual(len(kept), 2)
+
+            # run_step2 synthesizes omitted force_include candidate into Pass 2
+            p1_only_quote = {
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.2,
+                        "category": "chat_banter",
+                        "scene_type": "irl_chatting",
+                        "start_time": 2000.0,
+                        "end_time": 2035.0,
+                        "hook_options": ["บอก AI ก่อน"],
+                        "corrected_segments": [{"start": 2000.0, "end": 2035.0, "text": "เดี๋ยวบอก AI ไปก่อน"}],
+                    }
+                ]
+            }
+            p2_pass = {
+                "selected_clips": [
+                    {
+                        "clip_id": "clip_x",
+                        "viral_score": 4.2,
+                        "category": "funny_fail",
+                        "scene_type": "active_gameplay",
+                        "start_time": 865.0,
+                        "end_time": 902.0,
+                        "hook_options": ["ตีบอสสุดมันส์"],
+                        "corrected_segments": [{"start": 870.0, "end": 895.0, "text": "ตีบอสเลยโบร"}],
+                    }
+                ]
+            }
+            with mock.patch("step2_llm_curator.run_command", side_effect=lambda cmd, **kw: Path(cmd[-1]).write_bytes(b"JPG") or mock.Mock(returncode=0)):
+                with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", return_value=p1_only_quote):
+                    with mock.patch.object(step2_llm_curator.OllamaClient, "chat_json", return_value=p2_pass):
+                        with mock.patch.object(step2_llm_curator.OllamaClient, "unload_model"):
+                            with mock.patch("step2_llm_curator.release_cuda_memory"):
+                                step2_out = step2_llm_curator.run_step2(cfg, updated_s1, run_dir)
+            self.assertEqual(sum(1 for c in step2_out["selected_clips"] if c.get("force_include")), 2)
+
+            # 4. CLI --markers / --markers-only parsing & Telegram badge rendering
+            with mock.patch.object(sys, "argv", ["main_pipeline.py", "--markers", str(marker_file), "--markers-only"]):
+                parsed_args = main_pipeline.parse_args()
+                self.assertEqual(parsed_args.markers, str(marker_file))
+                self.assertTrue(parsed_args.markers_only)
+
+            html_report = main_pipeline.build_telegram_report_html(
+                {"filename": "stream.mkv", "duration": 3600.0},
+                [
+                    {
+                        "clip_id": "clip_01",
+                        "viral_score": 8.0,
+                        "category": "funny_fail",
+                        "duration": 37.0,
+                        "source": "manual_marker",
+                        "marker_note": "Boss <1>",
+                        "highlight_quote": "AI <quote>",
+                        "hook_options": ["ตีบอส"],
+                        "caption_and_hashtags": "#Shorts",
+                        "fcpxml_path": "C:/out/clip_01.fcpxml",
+                    }
+                ],
+            )
+            self.assertIn("[Manual: Boss &lt;1&gt;] [Quote: AI &lt;quote&gt;]", html_report)
+
+            # run_pipeline forwards markers_path & markers_only=True and skips quote miner
+            cfg_json = {
+                **{k: v for k, v in cfg.items() if k != "resolved_paths"},
+                "paths": {
+                    **cfg["paths"],
+                    "raw_videos_dir": str(cfg["resolved_paths"]["raw_videos_dir"]),
+                    "workspace_dir": str(cfg["resolved_paths"]["workspace_dir"]),
+                    "resolve_imports_dir": str(cfg["resolved_paths"]["resolve_imports_dir"]),
+                    "output_shorts_dir": str(cfg["resolved_paths"]["output_shorts_dir"]),
+                    "history_file": str(cfg["resolved_paths"]["history_file"]),
+                    "log_dir": str(cfg["resolved_paths"]["log_dir"]),
+                    "system_prompt_file": str(cfg["resolved_paths"]["system_prompt_file"]),
+                },
+            }
+            cfg_path = tmp / "cfg_markers.json"
+            cfg_path.write_text(json.dumps(cfg_json), encoding="utf-8")
+
+            fake_s1 = {"run_id": "r_mk", "media_info": {"video_path": str(vid_path), "filename": vid_path.name, "duration": 3500.0}, "transcript_segments": t_segs, "candidates": cands, "markers_only": True}
+            fake_s2 = {"selected_clips": [{"clip_id": "clip_01", "viral_score": 8.0, "category": "funny_fail", "start_time": 865.0, "end_time": 902.0, "hook_options": ["h"], "caption_and_hashtags": "#s", "edit_markers": [], "corrected_segments": [], "source": "manual_marker", "marker_note": "Boss", "force_include": True}]}
+            fake_s3 = {"packages": [{"package_name": "p1", "clip": fake_s2["selected_clips"][0], "fcpxml_path": "p.fcpxml", "timeline_plan": {"total_duration": 37.0}}]}
+            try:
+                with mock.patch("main_pipeline.run_step1", return_value=fake_s1) as s1_mock:
+                    with mock.patch("main_pipeline.step2_llm_curator.mine_quote_candidates") as qm_mock:
+                        with mock.patch("main_pipeline.run_step2", return_value=fake_s2):
+                            with mock.patch("main_pipeline.verify_and_proofread_subtitles", side_effect=lambda **kw: kw["clips"]):
+                                with mock.patch("main_pipeline.run_step3", return_value=fake_s3):
+                                    rc = main_pipeline.run_pipeline(
+                                        config_path=cfg_path,
+                                        skip_lock_check=True,
+                                        skip_render=True,
+                                        skip_telegram=True,
+                                        markers_path=marker_file,
+                                        markers_only=True,
+                                    )
+            finally:
+                mp_logger = logging.getLogger("main_pipeline")
+                for handler in list(mp_logger.handlers):
+                    handler.close()
+                    mp_logger.removeHandler(handler)
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(s1_mock.call_args.kwargs["markers_path"], marker_file)
+            self.assertTrue(s1_mock.call_args.kwargs["markers_only"])
+            qm_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

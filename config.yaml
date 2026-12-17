@@ -39,9 +39,12 @@ audio:
   min_spike_distance_seconds: 8.0
 
 whisper:
-  # Fast & accurate Stage 1 scan (~18x realtime); Step 2b Thai-tuned model + Pass 3 LLM repair Thai/EN gaming slang
+  # 20-30m High-Accuracy Mode: Stage 1 VAD-Demucs + Step 2b Dual-ASR (Thonburian + large-v3) + DeepSeek Pass 3 fusion
   model_size: "large-v3-turbo"
+  stage1_vocal_isolation: "auto"
   precision_model_size: "Vinxscribe/biodatlab-whisper-th-large-v3-faster"
+  precision_secondary_model_size: "large-v3"
+  precision_beam_size: 8
   vocal_isolation: "auto"
   demucs_model: "htdemucs"
   device: "cuda"
@@ -56,10 +59,10 @@ whisper:
     min_silence_duration_ms: 700
     speech_pad_ms: 250
   condition_on_previous_text: false
-  beam_size: 3
+  beam_size: 5
   # Candidate generation bounds (Step 2 pre-selection)
   min_candidates: 8
-  max_candidates: 18
+  max_candidates: 24
   min_clip_seconds: 25.0
   max_clip_seconds: 75.0
   merge_gap_seconds: 12.0
@@ -113,8 +116,14 @@ ollama:
       - "แคมป์มิด (camp mid)"
       - "โบร (bro)"
 
+quote_mining:
+  enabled: true
+  max_quote_candidates: 8
+  batch_window_seconds: 900.0
+
 deepseek:
   enabled: true
+  use_for_quote_mining: true
   use_for_pass1: true
   use_for_pass3: true
   disable_thinking: true

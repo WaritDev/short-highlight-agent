@@ -42,6 +42,7 @@ from step1_audio_transcribe import (
     retranscribe_clip_windows,
     run_step1,
 )
+import step2_llm_curator
 from step2_llm_curator import run_step2, verify_and_proofread_subtitles
 from step3_resolve_exporter import run_step3
 from step4_preview_render import run_step4
@@ -88,6 +89,17 @@ def build_telegram_report_html(
         fcpxml_win = html.escape(wsl_to_windows_path(str(clip.get("fcpxml_path", ""))))
 
         lines.append(f"<b>• {cid}</b> | Score: <b>{score}/10</b> | <i>{cat}</i> ({clip_dur:.1f}s)")
+        source = str(clip.get("source", "")).strip()
+        highlight_quote = str(clip.get("highlight_quote", "")).strip()
+        marker_note = str(clip.get("marker_note", "")).strip()
+        badges: list[str] = []
+        if source == "manual_marker":
+            manual_label = f"Manual: {marker_note}" if marker_note else "Manual"
+            badges.append(f"[{html.escape(manual_label)}]")
+        if highlight_quote:
+            badges.append(f"[Quote: {html.escape(highlight_quote)}]")
+        if badges:
+            lines.append(f"  <code>{' '.join(badges)}</code>")
         if hooks:
             lines.append("  <b>Hooks:</b>")
             for idx, h in enumerate(hooks[:3], start=1):
@@ -308,6 +320,8 @@ def run_pipeline(
     skip_telegram: bool = False,
     cleanup_only: bool = False,
     dry_run: bool = False,
+    markers_path: Path | None = None,
+    markers_only: bool = False,
 ) -> int:
     """Execute the end-to-end sequential stream highlight pipeline."""
     config = load_config(config_path)
@@ -350,6 +364,8 @@ def run_pipeline(
         run_dir=run_dir,
         skip_lock_check=skip_lock_check,
         specific_video=specific_video,
+        markers_path=markers_path,
+        markers_only=markers_only,
         logger=logger,
     )
     if step1_data is None:
@@ -362,6 +378,20 @@ def run_pipeline(
             logger=logger,
         )
         return 0
+
+    # Step 1b: Semantic Quote Miner across full stream transcript (skipped in --markers-only mode)
+    if not markers_only:
+        try:
+            step1_data = step2_llm_curator.mine_quote_candidates(
+                config=config,
+                step1_data=step1_data,
+                run_dir=run_dir,
+                logger=logger,
+            )
+        except Exception as exc:
+            logger.warning("Quote mining failed (%s); continuing with spike/manual candidates.", exc)
+    else:
+        logger.info("Skipping Quote Miner (--markers-only mode).")
 
     # Step 2: Multimodal Two-Pass Shot Selection (gemma4:12b) + Ollama VRAM unload
     step2_data = run_step2(
@@ -461,6 +491,18 @@ def run_pipeline(
                 }
             )
 
+    # Propagate curation badges (source, highlight_quote, marker_note) onto report dicts
+    clip_meta_by_id = {
+        str(c.get("clip_id", "")): c for c in (step2_data.get("selected_clips") or [])
+    }
+    for rclip in clips_for_report:
+        src_clip = clip_meta_by_id.get(str(rclip.get("clip_id", "")))
+        if not src_clip:
+            continue
+        for field in ("source", "highlight_quote", "marker_note", "force_include"):
+            if field in src_clip and field not in rclip:
+                rclip[field] = src_clip[field]
+
     # Step 5: Telegram Morning Delivery & History Logging + 7-Day Storage Hygiene
     if not skip_telegram and not dry_run:
         try:
@@ -513,6 +555,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-telegram", action="store_true", help="Do not send Telegram notifications")
     parser.add_argument("--cleanup-only", action="store_true", help="Only enforce 7-day processed video cleanup")
     parser.add_argument("--dry-run", action="store_true", help="Run without Telegram sends, history writes, or deletions")
+    parser.add_argument(
+        "--markers",
+        default=None,
+        help="Path to manual highlight marker .txt file (supports HH:MM:SS and HH:MM:SS-HH:MM:SS)",
+    )
+    parser.add_argument(
+        "--markers-only",
+        action="store_true",
+        help="Skip full-stream Whisper/Quote Mining and process only manual marker windows",
+    )
     return parser.parse_args()
 
 
@@ -526,6 +578,8 @@ def main() -> int:
         skip_telegram=args.skip_telegram,
         cleanup_only=args.cleanup_only,
         dry_run=args.dry_run,
+        markers_path=Path(args.markers) if args.markers else None,
+        markers_only=args.markers_only,
     )
 
 
