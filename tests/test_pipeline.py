@@ -747,7 +747,8 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
 
             # Verify SRT & ASS files (animated floating Hook Pill only in preview_burn.ass)
             srt_text = Path(pkg["srt_path"]).read_text(encoding="utf-8")
-            self.assertIn("โลว์แล้ว ยิงเลย", srt_text)
+            self.assertIn("โลว์แล้ว", srt_text)
+            self.assertIn("ยิงเลย", srt_text)
             ass_text = Path(pkg["ass_path"]).read_text(encoding="utf-8")
             self.assertIn("PlayResX: 1080", ass_text)
             self.assertNotIn("ช็อตนี้ตึงจัด!", ass_text)
@@ -831,10 +832,10 @@ class TestStep3AndStep4ResolveRender(unittest.TestCase):
             hook_title="เปิด Steam ปุ๊บตึงปั๊บ 🔥",
             total_duration=5.0,
         )
-        # Bold=0 and Spacing=0 keep IBM Plex Sans Thai combining marks clean
-        self.assertIn("Style: KaraokeWord,IBM Plex Sans Thai,66,&H00FFFFFF,&H0038D4FF,&H000D0D12,&HA8000000,0,0,0,0,100,100,0,0,1", ass_out)
-        # Uniform line-level pop-in on first sub-event and continuous offset on subsequent sub-events
-        self.assertIn(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)\t(85,160,\fscx100\fscy100)", ass_out)
+        # Bold=0 and Spacing=0 keep bundled Bold .ttf fonts crisp with zero Thai vowel/tone overlap
+        self.assertIn("Style: KaraokeWord,IBM Plex Sans Thai,66,&H00FFFFFF,&H0038D4FF,&H000A0A0A,&H90000000,0,0,0,0,100,100,0,0,1", ass_out)
+        # Snappy 100% -> 114% -> 100% ease-out pop-in without vertical jitter
+        self.assertIn(r"\fscx100\fscy100\t(0,30,\fscx114\fscy114)\t(30,85,0.6,\fscx100\fscy100)", ass_out)
         self.assertIn(r"{\c&H0038D4FF&}Steam{\c&H00FFFFFF&}", ass_out)
         self.assertIn(r"\N", ass_out)
         self.assertIn("HookPillBg", ass_out)
@@ -2210,10 +2211,10 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
         # Every cue (including teaser and long space-less Thai) produces crisp SRT without extra spaces
         srt_text = step3_resolve_exporter.generate_srt_content(plan["subtitles"])
         self.assertIn("สแปมมาสเตอร์", srt_text)
-        self.assertIn("อันนี้ค่อนข้างหนาว", srt_text)
+        self.assertIn("ค่อนข้าง", srt_text)
         self.assertNotIn("สแปม มาสเตอร์", srt_text)
 
-        # Every KaraokeWord Dialogue event receives the Warm Gold active highlight consistently
+        # Every KaraokeWord Dialogue event receives the active accent highlight consistently
         ass_text = step3_resolve_exporter.generate_ass_content(
             subtitles=plan["subtitles"],
             render_cfg={"subtitle_pop_animation": True, "subtitle_highlight_color": "&H0038D4FF&"},
@@ -2226,9 +2227,9 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
         for ln in karaoke_lines:
             self.assertIn(r"{\c&H0038D4FF&}", ln)
 
-        # Both teaser ("สแปมมาสเตอร์") and long space-less Thai sentence animate progressively across multiple beats
+        # Both teaser ("สแปมมาสเตอร์") and long space-less Thai sentence animate cleanly word-by-word
         self.assertTrue(any(r"{\c&H0038D4FF&}สแปม" in ln for ln in karaoke_lines))
-        self.assertTrue(any(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)" in ln for ln in karaoke_lines))
+        self.assertTrue(any(r"\fscx100\fscy100\t(0,30,\fscx114\fscy114)" in ln for ln in karaoke_lines))
 
     def test_extract_clip_wav_bytes_and_continuous_secondary_dual_asr(self) -> None:
         import io
@@ -2737,6 +2738,86 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             self.assertEqual(verified[0]["corrected_segments"][1]["text"], "วาง spike แล้วนะ ระวัง flank")
             self.assertEqual(verified[0]["corrected_segments"][2]["text"], "เก็บ 3 ตัวที่ site A แล้วสวย")
             self.assertTrue(verified[0]["subtitle_verification"]["audio_grounded"])
+
+    def test_speech_velocity_pacing_pythainlp_semantic_colors_and_safe_zone(self) -> None:
+        # 1. Punctuation cleaning keeps ! / ? and decimals while dropping commas/periods
+        cleaned = step3_resolve_exporter._clean_subtitle_punctuation("clutch 1.5, vequalir โหดมาก!...")
+        self.assertEqual(cleaned, "clutch 1.5 vequalir โหดมาก!")
+
+        # 2. Thai word-boundary segmentation preserves English gaming tokens (vequalir, 1v3, clutch)
+        toks = step3_resolve_exporter._tokenize_thai_english_words("clutch 1v3 กับ vequalir สแปมมาสเตอร์.")
+        texts = [t["text"] for t in toks]
+        self.assertIn("clutch", texts)
+        self.assertIn("1v3", texts)
+        self.assertIn("vequalir", texts)
+        self.assertIn("สแปม", texts)
+        self.assertIn("มาสเตอร์", texts)
+        self.assertNotIn(".", "".join(texts))
+
+        # 3. Dynamic velocity pacing, >250ms pause split, -40ms anticipation, >=180ms clamp & non-overlap
+        clip = {
+            "clip_id": "clip_01",
+            "start_time": 10.0,
+            "end_time": 15.0,
+            "hook_options": ["clutch ตึงจัด"],
+            "edit_markers": [],
+            "corrected_segments": [
+                {"start": 10.2, "end": 14.5, "text": "เฮ้ย แตกหนึ่ง, เก็บ ace กับ vequalir!"}
+            ],
+        }
+        # Whisper words have a 500ms silence gap between 11.40 and 11.90 (> 250ms -> must split!)
+        t_segs = [
+            {
+                "start": 10.2,
+                "end": 14.5,
+                "text": "เฮ้ย แตกหนึ่ง เก็บ ace กับ vequalir",
+                "words": [
+                    {"start": 10.20, "end": 10.75, "word": "เฮ้ย"},
+                    {"start": 10.80, "end": 11.40, "word": "แตกหนึ่ง"},
+                    {"start": 11.90, "end": 12.60, "word": "เก็บ"},
+                    {"start": 12.62, "end": 13.10, "word": "ace"},
+                    {"start": 13.12, "end": 13.55, "word": "กับ"},
+                    {"start": 13.58, "end": 14.40, "word": "vequalir"},
+                ],
+            }
+        ]
+        cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+        plan = step3_resolve_exporter.build_timeline_plan(
+            clip=clip,
+            transcript_segments=t_segs,
+            resolve_cfg={"fps": 60, "silence_cut_threshold_seconds": 1.5, "enable_teaser_cold_open": False},
+            render_cfg=cfg["render"],
+        )
+        subs = plan["subtitles"]
+        # Pause > 250ms splits into multiple chunks, fast FPS chunk <= 2 words
+        self.assertGreaterEqual(len(subs), 3)
+        for idx in range(len(subs)):
+            self.assertGreaterEqual(subs[idx]["end"] - subs[idx]["start"], 0.179)
+            self.assertLessEqual(len(subs[idx]["words"]), 2)
+            if idx + 1 < len(subs):
+                self.assertLessEqual(subs[idx]["end"], subs[idx + 1]["start"] + 1e-6)
+        self.assertGreaterEqual(subs[0]["start"], 0.0)
+
+        # 4. ASS colors (#FFE600 accent, #FF4D4D danger, #00E5FF play, #0A0A0A outline 6.5) & 64% safe-zone Y (691)
+        ass_out = step3_resolve_exporter.generate_ass_content(
+            subtitles=subs,
+            render_cfg=cfg["render"],
+            resolve_cfg=cfg["resolve_export"],
+            hook_title="ace",
+            total_duration=plan["total_duration"],
+        )
+        self.assertIn("Style: KaraokeWord,IBM Plex Sans Thai,68,&H00FFFFFF,&H0000E6FF,&H000A0A0A,&H90000000,0,0,0,0,100,100,0,0,1,6.5,3.0,2,64,64,691,1", ass_out)
+        self.assertIn(r"{\c&H004D4DFF&}", ass_out)  # #FF4D4D Coral Red on danger word ("แตก...")
+        self.assertIn(r"{\c&H00FFE500&}", ass_out)  # #00E5FF Electric Cyan on play word ("ace" / "เก็บ")
+        self.assertIn(r"\fscx100\fscy100\t(0,30,\fscx114\fscy114)\t(30,85,0.6,\fscx100\fscy100)", ass_out)
+        # Zero overlapping ASS Dialogue events
+        ev_times = []
+        for ln in ass_out.splitlines():
+            if ",KaraokeWord," in ln:
+                parts = ln.split(",", 3)
+                ev_times.append((parts[1], parts[2]))
+        for i in range(len(ev_times) - 1):
+            self.assertLessEqual(ev_times[i][1], ev_times[i + 1][0])
 
 
 if __name__ == "__main__":

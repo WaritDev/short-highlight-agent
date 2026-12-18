@@ -212,10 +212,37 @@ render:
   audio_bitrate: "192k"
   audio_sample_rate: 48000
   audio_crossfade_seconds: 0.025
-  # Modern IBM Plex Sans Thai styling (clean spacing, zero overlapping vowels/tone marks)
+  # Modern Thai+English viral caption config (unified subtitle_style object)
   font_name: "IBM Plex Sans Thai"
-  subtitle_font_size: 66
-  subtitle_margin_v: 390
+  subtitle_font_size: 68
+  subtitle_margin_v: 691
+  subtitle_style:
+    font_name: "IBM Plex Sans Thai"
+    font_size: 68
+    safe_zone_y_pct: 0.64        # ~62-66% down from top on 1080x1920 (above TikTok UI & webcam)
+    margin_l: 64
+    margin_r: 64
+    base_color: "#FFFFFF"        # Crisp white base layer
+    outline_color: "#0A0A0A"     # High-contrast dark outline
+    outline_width: 6.5           # Thick 6-8px outline at 1080p
+    shadow_color: "#000000"
+    shadow_alpha: "90"
+    shadow_depth: 3.0
+    accent_color: "#FFE600"      # Active-word Neon Yellow highlight
+    hype_danger_color: "#FF4D4D" # Coral Red (deaths, fails, cracked shots)
+    hype_play_color: "#00E5FF"   # Electric Cyan (clean plays, callouts, numbers)
+    semantic_hype_colors: true
+    max_words_normal: 3          # Normal speech: 2-3 words/chunk
+    max_words_fast: 2            # Fast/hype/FPS callouts: 1-2 words/chunk
+    fast_velocity_wps: 3.6
+    max_chars_per_line: 18.0     # Single-line preferred, max 2 lines
+    max_lines: 2
+    pause_split_ms: 250          # Split immediately on gaps > 250ms
+    anticipation_ms: -40         # -30ms to -50ms onset anticipation
+    min_word_duration_ms: 180    # Clamp micro-durations >= 180ms
+    pop_animation: true
+    pop_peak_scale: 114          # 100% -> 114% -> 100%
+    pop_duration_ms: 85          # ~70-90ms snappy ease-out pop
   # Animated floating Hook Pill (shows for first 3.0s with elastic bounce-in & fade-out)
   hook_font_size: 46
   hook_margin_y: 195
