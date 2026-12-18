@@ -198,19 +198,160 @@ def _merge_thai_combining_tokens(tokens: list[dict[str, Any]]) -> list[dict[str,
     return merged
 
 
-def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.16) -> list[dict[str, Any]]:
-    """Group micro-duration Thai syllable tokens so word highlights stay smooth and readable."""
-    if not tokens:
-        return []
+def _coalesce_short_words(tokens: list[dict[str, Any]], min_dur: float = 0.14) -> list[dict[str, Any]]:
+    """Group micro-duration syllable tokens cleanly while keeping multi-word karaoke cues animated."""
+    if not tokens or len(tokens) <= 2:
+        return [dict(tok) for tok in tokens]
     coalesced: list[dict[str, Any]] = []
     for tok in tokens:
-        if coalesced and (coalesced[-1]["end"] - coalesced[-1]["start"]) < min_dur:
-            sep = "" if (not tok["text"].isascii() or not coalesced[-1]["text"].isascii()) else " "
+        if (
+            coalesced
+            and (coalesced[-1]["end"] - coalesced[-1]["start"]) < min_dur
+            and len(tokens) - len(coalesced) >= 1
+        ):
+            sep = tok.get("join_before", "" if (not tok["text"].isascii() or not coalesced[-1]["text"].isascii()) else " ")
             coalesced[-1]["text"] = f"{coalesced[-1]['text']}{sep}{tok['text']}".strip()
             coalesced[-1]["end"] = max(coalesced[-1]["end"], tok["end"])
         else:
             coalesced.append(dict(tok))
     return coalesced
+
+
+_THAI_LEADING_VOWELS = set("\u0E40\u0E41\u0E42\u0E43\u0E44")  # เ แ โ ใ ไ
+_THAI_TRAILING_MARKS = set("\u0E30\u0E31\u0E32\u0E33\u0E34\u0E35\u0E36\u0E37\u0E38\u0E39\u0E3A\u0E45\u0E46\u0E2F")
+
+
+def _segment_thai_clusters(token: str) -> list[str]:
+    """Split a space-less Thai/mixed string into indivisible grapheme-safe orthographic units."""
+    units: list[str] = []
+    i = 0
+    n = len(token)
+    while i < n:
+        buf = token[i]
+        i += 1
+        # Leading vowels (เ แ โ ใ ไ) must stay bound to the following base consonant
+        if buf in _THAI_LEADING_VOWELS and i < n:
+            buf += token[i]
+            i += 1
+        while i < n:
+            ch = token[i]
+            if unicodedata.category(ch) in {"Mn", "Mc"} or ch in _THAI_TRAILING_MARKS or ch == "\uFE0F":
+                buf += ch
+                i += 1
+            else:
+                break
+        units.append(buf)
+    return units
+
+
+def _tokenize_phrase_chunks(
+    text: str,
+    min_split_vis: float = 6.5,
+    target_beats: int | None = None,
+) -> list[dict[str, str]]:
+    """Tokenize Thai/English phrase into display beats for uniform karaoke animation without bogus spaces."""
+    raw_tokens = text.split()
+    out: list[dict[str, str]] = []
+    for raw_idx, raw_tok in enumerate(raw_tokens):
+        join_before = " " if raw_idx > 0 else ""
+        vis_len = _visual_char_len(raw_tok)
+        has_thai = any("\u0E01" <= ch <= "\u0E5B" for ch in raw_tok)
+        if has_thai and vis_len >= min_split_vis:
+            units = _segment_thai_clusters(raw_tok)
+            if len(units) >= 3:
+                est_beats = int(round(vis_len / 4.8))
+                desired = target_beats if (target_beats and target_beats >= 2 and len(raw_tokens) == 1) else est_beats
+                n_beats = max(2, min(len(units) // 2, max(2, desired)))
+                if n_beats >= 2:
+                    base_sz, rem = divmod(len(units), n_beats)
+                    cursor = 0
+                    for b in range(n_beats):
+                        take = base_sz + (1 if b < rem else 0)
+                        piece = "".join(units[cursor : cursor + take])
+                        cursor += take
+                        if piece:
+                            out.append({"text": piece, "join_before": join_before if b == 0 else ""})
+                    continue
+        out.append({"text": raw_tok, "join_before": join_before})
+    return out
+
+
+def _align_phrase_tokens_to_span(
+    text: str,
+    c_start: float,
+    c_end: float,
+    whisper_words: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Align tokenized Thai+English phrase chunks cleanly onto [c_start, c_end] with word timestamps."""
+    whisper_words = whisper_words or []
+    raw_tokens = text.split()
+    if not raw_tokens:
+        return []
+
+    if len(raw_tokens) == len(whisper_words) and whisper_words:
+        aligned: list[dict[str, Any]] = []
+        for raw_idx, (raw_tok, w) in enumerate(zip(raw_tokens, whisper_words)):
+            sub_chunks = _tokenize_phrase_chunks(raw_tok)
+            base_join = " " if raw_idx > 0 else ""
+            if len(sub_chunks) == 1:
+                aligned.append(
+                    {
+                        "start": float(w["start"]),
+                        "end": float(w["end"]),
+                        "text": sub_chunks[0]["text"],
+                        "join_before": base_join,
+                    }
+                )
+            else:
+                weights = [max(0.8, _visual_char_len(ch["text"])) for ch in sub_chunks]
+                total_w = max(1.0, sum(weights))
+                ws, we = float(w["start"]), float(w["end"])
+                span = max(0.08, we - ws)
+                cur = ws
+                for sc_idx, (ch, wt) in enumerate(zip(sub_chunks, weights)):
+                    dur = span * (wt / total_w)
+                    aligned.append(
+                        {
+                            "start": cur,
+                            "end": cur + dur,
+                            "text": ch["text"],
+                            "join_before": base_join if sc_idx == 0 else "",
+                        }
+                    )
+                    cur += dur
+        return aligned
+
+    chunks = _tokenize_phrase_chunks(text, target_beats=len(whisper_words) or None)
+    if len(chunks) == 1:
+        return [{"start": c_start, "end": c_end, "text": chunks[0]["text"], "join_before": chunks[0]["join_before"]}]
+
+    weights = [max(0.8, _visual_char_len(ch["text"])) for ch in chunks]
+    total_w = max(1.0, sum(weights))
+    span = max(0.08, c_end - c_start)
+    cursor = c_start
+    aligned = []
+    for ch, wt in zip(chunks, weights):
+        dur = span * (wt / total_w)
+        aligned.append(
+            {
+                "start": cursor,
+                "end": cursor + dur,
+                "text": ch["text"],
+                "join_before": ch["join_before"],
+            }
+        )
+        cursor += dur
+    return aligned
+
+
+def _join_phrase_tokens(tokens: list[dict[str, Any]]) -> str:
+    """Reconstruct natural cue text respecting explicit spaces vs intra-word Thai beat splits."""
+    parts: list[str] = []
+    for i, tok in enumerate(tokens):
+        if i > 0:
+            parts.append(str(tok.get("join_before", " ")))
+        parts.append(str(tok["text"]))
+    return "".join(parts).strip()
 
 
 def _normalize_mixed_thai_english(text: str) -> str:
@@ -283,7 +424,7 @@ def _build_timeline_subtitles(
 
     phrases: list[dict[str, Any]] = []
 
-    # Teaser phrase: prefer clean intelligible text from corrected_segments/transcript overlapping teaser
+    # Teaser phrase: apply the exact same Thai/English beat tokenization & karaoke alignment as main cues
     teaser_seg = next((ts for ts in timeline_segments if ts.get("is_teaser")), None)
     if teaser_seg is not None:
         ts_src_s = float(teaser_seg["source_start"])
@@ -297,14 +438,26 @@ def _build_timeline_subtitles(
         if overlapping_cues:
             teaser_line = _normalize_mixed_thai_english(" ".join(overlapping_cues))
             if 3 <= _visual_char_len(teaser_line) <= 30:
-                phrases.append(
-                    {
-                        "start": 0.0,
-                        "end": round(ts_dur, 3),
-                        "text": teaser_line,
-                        "words": [{"start": 0.0, "end": round(ts_dur, 3), "text": teaser_line, "is_teaser": True}],
-                    }
+                teaser_whisper = [
+                    w for w in mapped_words if w.get("is_teaser")
+                ]
+                teaser_aligned = _align_phrase_tokens_to_span(
+                    teaser_line,
+                    0.0,
+                    round(ts_dur, 3),
+                    whisper_words=teaser_whisper,
                 )
+                for item in teaser_aligned:
+                    item["is_teaser"] = True
+                if teaser_aligned:
+                    phrases.append(
+                        {
+                            "start": 0.0,
+                            "end": round(ts_dur, 3),
+                            "text": teaser_line,
+                            "words": teaser_aligned,
+                        }
+                    )
 
     main_words = [w for w in mapped_words if not w.get("is_teaser")]
     corrected_segs = clip.get("corrected_segments") or []
@@ -314,8 +467,10 @@ def _build_timeline_subtitles(
             return
         # Ensure strict monotonic non-overlapping token timestamps inside the phrase
         fixed_words: list[dict[str, Any]] = []
-        for item in bucket:
+        for idx_b, item in enumerate(bucket):
             w = dict(item)
+            if idx_b == 0:
+                w["join_before"] = ""
             if fixed_words and w["start"] < fixed_words[-1]["end"]:
                 w["start"] = fixed_words[-1]["end"]
             if w["end"] <= w["start"] + 0.04:
@@ -325,7 +480,7 @@ def _build_timeline_subtitles(
             {
                 "start": round(fixed_words[0]["start"], 3),
                 "end": round(fixed_words[-1]["end"], 3),
-                "text": " ".join(x["text"] for x in fixed_words),
+                "text": _join_phrase_tokens(fixed_words),
                 "words": fixed_words,
             }
         )
@@ -350,42 +505,23 @@ def _build_timeline_subtitles(
                 if c_end <= c_start + 0.08:
                     continue
 
-            # Split corrected text into display chunks and align timings
-            tokens = c_text.split()
-            if not tokens:
+            aligned = _align_phrase_tokens_to_span(c_text, c_start, c_end, whisper_words=overlapping_words)
+            if not aligned:
                 continue
 
-            if len(tokens) == len(overlapping_words) and overlapping_words:
-                aligned = [
-                    {"start": w["start"], "end": w["end"], "text": tok}
-                    for tok, w in zip(tokens, overlapping_words)
-                ]
-            elif len(tokens) == 1:
-                aligned = [{"start": c_start, "end": c_end, "text": tokens[0]}]
-            else:
-                # Distribute timings proportionally across visual character widths within [c_start, c_end]
-                weights = [max(0.8, _visual_char_len(t)) for t in tokens]
-                total_w = max(1.0, sum(weights))
-                span = c_end - c_start
-                cursor = c_start
-                aligned = []
-                for tok, wt in zip(tokens, weights):
-                    dur = span * (wt / total_w)
-                    aligned.append({"start": cursor, "end": cursor + dur, "text": tok})
-                    cursor += dur
-
             aligned = _coalesce_short_words(_merge_thai_combining_tokens(aligned))
-            # Chunk into clean 1-2 line 9:16 subtitle bursts (<= 28 visual chars, <= 5 tokens)
+            # Chunk into clean 1-2 line 9:16 subtitle bursts (<= 24 visual chars, <= 5 tokens)
             bucket: list[dict[str, Any]] = []
             bucket_vis = 0.0
             for item in aligned:
                 item_vis = _visual_char_len(item["text"])
-                if bucket and (bucket_vis + item_vis > 28.0 or len(bucket) >= 5):
+                if bucket and (bucket_vis + item_vis > 24.0 or len(bucket) >= 5):
                     _emit_phrase(bucket)
                     bucket = []
                     bucket_vis = 0.0
                 bucket.append(item)
-                bucket_vis += item_vis + 0.6
+                sep_vis = 0.6 if (len(bucket) > 1 and item.get("join_before", " ") == " ") else 0.0
+                bucket_vis += item_vis + sep_vis
             _emit_phrase(bucket)
     elif main_words:
         bucket = []
@@ -561,19 +697,24 @@ def _format_ass_cs(cs_total: int) -> str:
 
 
 def _choose_line_break_index(words: list[dict[str, Any]], max_single_line_vis: float = 20.0) -> int | None:
-    """Return token split index for a balanced 2-line ASS wrap, or None to stay 1 line."""
+    """Return token split index for a balanced 2-line ASS wrap (preferring explicit spaces), or None for 1 line."""
     if len(words) < 2:
         return None
-    total_vis = sum(_visual_char_len(str(w["text"])) for w in words) + 0.55 * (len(words) - 1)
+    sep_widths = [0.55 if words[i + 1].get("join_before", " ") == " " else 0.0 for i in range(len(words) - 1)]
+    total_vis = sum(_visual_char_len(str(w["text"])) for w in words) + sum(sep_widths)
     if total_vis <= max_single_line_vis:
         return None
 
+    has_space_breaks = any(words[i + 1].get("join_before", " ") == " " for i in range(len(words) - 1))
     best_idx = None
     best_diff = float("inf")
     prefix = 0.0
     for i in range(len(words) - 1):
-        prefix += _visual_char_len(str(words[i]["text"])) + (0.55 if i > 0 else 0.0)
-        suffix = total_vis - prefix - 0.55
+        prefix += _visual_char_len(str(words[i]["text"])) + (sep_widths[i - 1] if i > 0 else 0.0)
+        suffix = total_vis - prefix - sep_widths[i]
+        is_space_boundary = words[i + 1].get("join_before", " ") == " "
+        if has_space_breaks and not is_space_boundary:
+            continue
         diff = abs(prefix - suffix)
         if diff < best_diff:
             best_diff = diff
@@ -713,9 +854,10 @@ def generate_ass_content(
             s_cs = max(0, int(round(float(cue["start"]) * 100)))
             e_cs = max(s_cs + 12, int(round(cue_end_f * 100)))
             prefix_tags = _phrase_pop_tags(0, is_first=True, is_last=True, fade_out=fade_out) if pop_anim else ""
+            wrapped = _wrap_single_cue_text(str(cue["text"]))
             events.append(
                 f"Dialogue: 1,{_format_ass_cs(s_cs)},{_format_ass_cs(e_cs)},KaraokeWord,,0,0,0,,"
-                f"{prefix_tags}{_wrap_single_cue_text(str(cue['text']))}"
+                f"{prefix_tags}{{\\c{highlight_color}}}{wrapped}{{\\c&H00FFFFFF&}}"
             )
             continue
 
@@ -756,7 +898,10 @@ def generate_ass_content(
                 else:
                     token_str = clean_tok
                 if j > 0:
-                    rendered_tokens.append(r"\N" if break_idx is not None and j == break_idx else " ")
+                    if break_idx is not None and j == break_idx:
+                        rendered_tokens.append(r"\N")
+                    else:
+                        rendered_tokens.append(str(tok.get("join_before", " ")))
                 rendered_tokens.append(token_str)
 
             line_text = prefix_tags + "".join(rendered_tokens)

@@ -2086,6 +2086,53 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
             self.assertEqual(cfg["whisper"]["model_size"], "large-v3")
 
+    def test_consistent_karaoke_animation_on_spaceless_thai_and_teasers(self) -> None:
+        clip = {
+            "clip_id": "clip_01",
+            "start_time": 10.0,
+            "end_time": 20.0,
+            "teaser_segment": {"start": 16.0, "end": 18.0},
+            "hook_options": ["ตึงจัด!"],
+            "edit_markers": [],
+            "corrected_segments": [
+                {"start": 10.0, "end": 13.0, "text": "อันนี้ค่อนข้างหนาวมากเลยครับ"},
+                {"start": 13.5, "end": 14.3, "text": "โอเค"},
+                {"start": 16.0, "end": 18.0, "text": "สแปมมาสเตอร์"},
+            ],
+        }
+        t_segs = [
+            {"start": 10.0, "end": 13.0, "text": "อันนี้ค่อนข้างหนาวมากเลยครับ", "words": []},
+            {"start": 13.5, "end": 14.3, "text": "โอเค", "words": []},
+            {"start": 16.0, "end": 18.0, "text": "สแปมมาสเตอร์", "words": []},
+        ]
+        plan = step3_resolve_exporter.build_timeline_plan(
+            clip=clip,
+            transcript_segments=t_segs,
+            resolve_cfg={"fps": 60, "silence_cut_threshold_seconds": 1.5, "enable_teaser_cold_open": True},
+        )
+        # Every cue (including teaser and long space-less Thai) produces crisp SRT without extra spaces
+        srt_text = step3_resolve_exporter.generate_srt_content(plan["subtitles"])
+        self.assertIn("สแปมมาสเตอร์", srt_text)
+        self.assertIn("อันนี้ค่อนข้างหนาว", srt_text)
+        self.assertNotIn("สแปม มาสเตอร์", srt_text)
+
+        # Every KaraokeWord Dialogue event receives the Warm Gold active highlight consistently
+        ass_text = step3_resolve_exporter.generate_ass_content(
+            subtitles=plan["subtitles"],
+            render_cfg={"subtitle_pop_animation": True, "subtitle_highlight_color": "&H0038D4FF&"},
+            resolve_cfg={"width": 1080, "height": 1920},
+            hook_title=plan["hook_title"],
+            total_duration=plan["total_duration"],
+        )
+        karaoke_lines = [ln for ln in ass_text.splitlines() if ",KaraokeWord," in ln]
+        self.assertGreaterEqual(len(karaoke_lines), 5)
+        for ln in karaoke_lines:
+            self.assertIn(r"{\c&H0038D4FF&}", ln)
+
+        # Both teaser ("สแปมมาสเตอร์") and long space-less Thai sentence animate progressively across multiple beats
+        self.assertTrue(any(r"{\c&H0038D4FF&}สแปม" in ln for ln in karaoke_lines))
+        self.assertTrue(any(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)" in ln for ln in karaoke_lines))
+
 
 if __name__ == "__main__":
     unittest.main()
