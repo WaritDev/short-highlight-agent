@@ -235,7 +235,8 @@ def build_ffmpeg_filtergraph(
     mic_order = int(media_info.get("mic_audio_order", 0))
     game_order = media_info.get("game_audio_order")
     has_game_track = game_order is not None and int(game_order) != mic_order
-    game_mix_vol = float(audio_cfg.get("game_mix_volume", 0.35))
+    game_mix_vol = float(audio_cfg.get("game_mix_volume", 0.85))
+    game_target_lufs = float(audio_cfg.get("game_target_lufs", -20.0))
     bgm_vol = float(render_cfg.get("bgm_volume", 0.16))
     sfx_vol = float(render_cfg.get("sfx_volume", 0.55))
 
@@ -324,8 +325,12 @@ def build_ffmpeg_filtergraph(
         f"loudnorm=I=-14:TP=-1.5:LRA=11,aresample={audio_sr},aformat=channel_layouts=stereo[mmaster];"
     )
     if has_game_track:
+        # Normalize OBS Track 3 (Game + Discord) relative to -14 LUFS Mic so gunfights & Discord voices stay crisp
         lines.append(
-            f"[graw]volume={game_mix_vol:.2f},aresample={audio_sr},aformat=channel_layouts=stereo[gatten];"
+            "[graw]highpass=f=60,"
+            "acompressor=threshold=-24dB:ratio=2.5:attack=12:release=150,"
+            f"loudnorm=I={game_target_lufs:.1f}:TP=-2.0:LRA=11,"
+            f"volume={game_mix_vol:.2f},aresample={audio_sr},aformat=channel_layouts=stereo[gatten];"
             "[mmaster][gatten]amix=inputs=2:duration=first:normalize=0[voice_mix];"
         )
         voice_node = "[voice_mix]"

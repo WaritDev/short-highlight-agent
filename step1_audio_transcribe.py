@@ -390,27 +390,31 @@ def _read_wav_mono_float32(wav_path: Path) -> tuple[int, Any]:
     return int(sample_rate), audio
 
 
-def detect_audio_spikes(
-    wav_path: Path,
-    window_seconds: float = 0.5,
-    prominence_db: float = 8.5,
-    min_distance_seconds: float = 8.0,
-    logger: logging.Logger | None = None,
-) -> dict[str, Any]:
-    """Analyze mic_clean.wav with numpy/scipy to detect speech-weighted dB spikes."""
+def _compute_wav_db_series(wav_path: Path, window_seconds: float) -> dict[str, Any]:
+    """Compute fixed-window RMS dBFS and 300-3400 Hz speech-band energy ratio for a WAV file."""
     import numpy as np  # type: ignore
-    from scipy.signal import butter, find_peaks, sosfilt  # type: ignore
+    from scipy.signal import butter, sosfilt  # type: ignore
 
     sample_rate, audio = _read_wav_mono_float32(wav_path)
     if audio.size == 0:
-        return {"baseline_db": -60.0, "window_seconds": window_seconds, "db_series": [], "spikes": []}
+        return {
+            "empty": True,
+            "baseline_db": -60.0,
+            "db_series": np.zeros(0, dtype=np.float32),
+            "speech_ratios": np.ones(0, dtype=np.float32),
+        }
 
     window_samples = max(1, int(sample_rate * window_seconds))
     usable_len = (len(audio) // window_samples) * window_samples
     if usable_len == 0:
         rms_val = float(np.sqrt(np.mean(audio**2)))
         db_val = float(20.0 * np.log10(max(rms_val, 1e-7)))
-        return {"baseline_db": db_val, "window_seconds": window_seconds, "db_series": [db_val], "spikes": []}
+        return {
+            "empty": True,
+            "baseline_db": db_val,
+            "db_series": np.array([db_val], dtype=np.float32),
+            "speech_ratios": np.ones(1, dtype=np.float32),
+        }
 
     blocks = audio[:usable_len].reshape(-1, window_samples)
     rms = np.sqrt(np.mean(blocks**2, axis=1))
@@ -428,8 +432,39 @@ def detect_audio_spikes(
     except Exception:
         pass
 
-    active_mask = db_series > -70.0
+    active_mask = db_series > -75.0
     baseline_db = float(np.median(db_series[active_mask])) if np.any(active_mask) else float(np.median(db_series))
+    return {
+        "empty": False,
+        "baseline_db": baseline_db,
+        "db_series": db_series,
+        "speech_ratios": speech_ratios,
+    }
+
+
+def detect_audio_spikes(
+    wav_path: Path,
+    window_seconds: float = 0.5,
+    prominence_db: float = 8.5,
+    min_distance_seconds: float = 8.0,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Analyze mic_clean.wav with numpy/scipy to detect speech-weighted dB spikes."""
+    import numpy as np  # type: ignore
+    from scipy.signal import find_peaks  # type: ignore
+
+    stats = _compute_wav_db_series(wav_path, window_seconds)
+    db_series = stats["db_series"]
+    baseline_db = float(stats["baseline_db"])
+    if stats["empty"]:
+        return {
+            "baseline_db": round(baseline_db, 2),
+            "window_seconds": window_seconds,
+            "db_series": [round(float(x), 2) for x in db_series.tolist()],
+            "spikes": [],
+        }
+
+    speech_ratios = stats["speech_ratios"]
 
     # Floor silent gaps so find_peaks prominence cannot spike to +120 dB next to dead digital silence
     noise_floor = max(baseline_db - 14.0, -58.0)
@@ -472,6 +507,91 @@ def detect_audio_spikes(
         "window_seconds": window_seconds,
         "db_series": [round(float(x), 2) for x in db_series.tolist()],
         "spikes": spikes,
+    }
+
+
+def detect_game_audio_events(
+    wav_path: Path,
+    window_seconds: float = 0.5,
+    prominence_db: float = 6.5,
+    min_distance_seconds: float = 4.0,
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Analyze Track 3 (Game + Discord) WAV for action/comms spikes and contiguous active intervals."""
+    import numpy as np  # type: ignore
+    from scipy.signal import find_peaks  # type: ignore
+
+    stats = _compute_wav_db_series(wav_path, window_seconds)
+    db_series = stats["db_series"]
+    baseline_db = float(stats["baseline_db"])
+    if stats["empty"]:
+        return {
+            "baseline_db": round(baseline_db, 2),
+            "window_seconds": window_seconds,
+            "active_threshold_db": -46.0,
+            "db_series": [round(float(x), 2) for x in db_series.tolist()],
+            "spikes": [],
+            "active_intervals": [],
+        }
+
+    speech_ratios = stats["speech_ratios"]
+    # Track 3 Desktop Audio is often attenuated in OBS (e.g. -10 dB), so allow lower absolute peaks than Mic
+    noise_floor = max(baseline_db - 12.0, -68.0)
+    floored_db = np.maximum(db_series, noise_floor)
+    min_height = clamp(baseline_db + max(7.0, prominence_db * 1.15), -46.0, -28.0)
+
+    distance_bins = max(1, int(round(min_distance_seconds / window_seconds)))
+    peak_indices, props = find_peaks(
+        floored_db,
+        prominence=prominence_db,
+        distance=distance_bins,
+        height=min_height,
+    )
+
+    spikes: list[dict[str, Any]] = []
+    prominences = props.get("prominences", [])
+    for idx, peak_idx in enumerate(peak_indices):
+        peak_db = float(db_series[peak_idx])
+        prom = float(prominences[idx]) if idx < len(prominences) else max(0.0, peak_db - baseline_db)
+        spikes.append(
+            {
+                "time": round(float(peak_idx) * window_seconds + (window_seconds / 2.0), 3),
+                "db": round(peak_db, 2),
+                "prominence": round(min(prom, 45.0), 2),
+                "relative_db": round(peak_db - baseline_db, 2),
+                "speech_band_ratio": round(float(speech_ratios[peak_idx]), 3),
+                "track": "game_discord",
+            }
+        )
+
+    # Extract contiguous Game/Discord activity intervals so jump-cuts never erase silent-mic gunfights
+    active_thresh_db = clamp(baseline_db + 6.5, -48.0, -34.0)
+    active_intervals: list[list[float]] = []
+    for bin_idx, val_db in enumerate(db_series):
+        if float(val_db) >= active_thresh_db:
+            b_start = max(0.0, round(bin_idx * window_seconds - 0.5, 3))
+            b_end = round((bin_idx + 1) * window_seconds + 0.5, 3)
+            if active_intervals and (b_start - active_intervals[-1][1]) <= 2.0:
+                active_intervals[-1][1] = max(active_intervals[-1][1], b_end)
+            else:
+                active_intervals.append([b_start, b_end])
+
+    if logger:
+        logger.info(
+            "Game+Discord audio analysis: baseline=%.1f dBFS (active>=%.1f), %d spikes, %d active intervals.",
+            baseline_db,
+            active_thresh_db,
+            len(spikes),
+            len(active_intervals),
+        )
+
+    return {
+        "baseline_db": round(baseline_db, 2),
+        "window_seconds": window_seconds,
+        "active_threshold_db": round(active_thresh_db, 2),
+        "db_series": [round(float(x), 2) for x in db_series.tolist()],
+        "spikes": spikes,
+        "active_intervals": active_intervals,
     }
 
 
@@ -1715,13 +1835,16 @@ def expand_manual_marker_windows(
     spike_result: dict[str, Any] | None = None,
     min_clip_sec: float = 25.0,
     max_clip_sec: float = 75.0,
+    game_spike_result: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Convert manual range/point markers into force-included candidate clip windows."""
     if not obs_markers:
         return []
 
     spike_result = spike_result or {}
+    game_spike_result = game_spike_result or {}
     spikes = spike_result.get("spikes", [])
+    game_spikes = game_spike_result.get("spikes", [])
     db_series = spike_result.get("db_series", [])
     window_sec = float(spike_result.get("window_seconds", 0.5))
     baseline_db = float(spike_result.get("baseline_db", -35.0))
@@ -1751,9 +1874,15 @@ def expand_manual_marker_windows(
                 raw_start = max(0.0, raw_end - min_clip_sec)
                 raw_end = min(effective_duration, raw_start + min_clip_sec)
             overlapping = [s for s in (clean_segments or transcript_segments) if s["end"] >= raw_start and s["start"] <= raw_end]
-            if overlapping:
-                snapped_start = max(0.0, float(overlapping[0]["start"]) - 0.5)
-                snapped_end = min(effective_duration, float(overlapping[-1]["end"]) + 0.5)
+            game_hits = [sp for sp in game_spikes if raw_start <= float(sp["time"]) <= raw_end]
+            if overlapping or game_hits:
+                cand_starts = [float(overlapping[0]["start"]) - 0.5] if overlapping else []
+                cand_ends = [float(overlapping[-1]["end"]) + 0.5] if overlapping else []
+                if game_hits:
+                    cand_starts.append(float(game_hits[0]["time"]) - 2.0)
+                    cand_ends.append(float(game_hits[-1]["time"]) + 1.5)
+                snapped_start = max(0.0, min(cand_starts))
+                snapped_end = min(effective_duration, max(cand_ends))
                 if min_clip_sec <= (snapped_end - snapped_start) <= max_clip_sec:
                     start, end = snapped_start, snapped_end
                 else:
@@ -1768,6 +1897,7 @@ def expand_manual_marker_windows(
         segs_out = valid_segs or all_segs
         peak_db = _max_db_in_window(db_series, window_sec, start, end)
         matching_spikes = [sp for sp in spikes if start <= float(sp["time"]) <= end]
+        matching_game_spikes = [sp for sp in game_spikes if start <= float(sp["time"]) <= end]
 
         pinned.append(
             {
@@ -1778,6 +1908,7 @@ def expand_manual_marker_windows(
                 "relative_db": round(peak_db - baseline_db, 2),
                 "spike_score": 100.0,
                 "spike_count": len(matching_spikes),
+                "game_spike_count": len(matching_game_spikes),
                 "obs_markers": [mk],
                 "chat_bursts": [],
                 "transcript_text": " ".join(str(s.get("text", "")) for s in segs_out).strip(),
@@ -1802,11 +1933,14 @@ def build_candidate_windows(
     min_clip_sec: float = 25.0,
     max_clip_sec: float = 75.0,
     merge_gap_sec: float = 12.0,
+    game_spike_result: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Cluster dB spikes, OBS markers, chat bursts, and dense speech into candidate clips, pinning manual markers."""
+    """Cluster mic+game dB spikes, OBS markers, chat bursts, and speech into candidates, pinning manual markers."""
     obs_markers = obs_markers or []
     chat_bursts = chat_bursts or []
+    game_spike_result = game_spike_result or {}
     spikes = spike_result.get("spikes", [])
+    game_spikes = game_spike_result.get("spikes", [])
     db_series = spike_result.get("db_series", [])
     window_sec = float(spike_result.get("window_seconds", 0.5))
     baseline_db = float(spike_result.get("baseline_db", -35.0))
@@ -1826,15 +1960,20 @@ def build_candidate_windows(
         spike_result=spike_result,
         min_clip_sec=min_clip_sec,
         max_clip_sec=max_clip_sec,
+        game_spike_result=game_spike_result,
     )
 
-    # 1. Collect anchor events (speech-weighted audio spikes + OBS markers + chat bursts)
+    # 1. Collect anchor events (mic spikes + Track 3 game/Discord spikes + OBS markers + chat bursts)
     anchors: list[tuple[float, float]] = []
     for sp in spikes:
         sb_ratio = float(sp.get("speech_band_ratio", 0.75))
-        # Down-weight non-vocal sub-bass gunshots/explosions so genuine reactions stand out
+        # Down-weight non-vocal sub-bass gunshots/explosions on Mic track so genuine reactions stand out
         weight = min(20.0, float(sp["prominence"])) * (0.45 + 0.75 * sb_ratio)
         anchors.append((float(sp["time"]), weight))
+    for gsp in game_spikes:
+        # Track 3 Game SFX (kills/gunfights) + Discord teammates are authentic highlight signals
+        g_weight = min(18.0, max(5.5, float(gsp["prominence"]) * 0.90))
+        anchors.append((float(gsp["time"]), g_weight))
     for mk in obs_markers:
         anchors.append((float(mk["time"]), 15.0))
     for ch in chat_bursts:
@@ -1876,7 +2015,8 @@ def build_candidate_windows(
         )
         all_segs_in_win = [s for s in transcript_segments if s["end"] > start and s["start"] < end]
         valid_segs_in_win = [s for s in all_segs_in_win if not _is_gibberish_transcript(str(s.get("text", "")))]
-        if not all_segs_in_win and not spikes:
+        matching_game_spikes = [sp for sp in game_spikes if start <= float(sp["time"]) <= end]
+        if not all_segs_in_win and not spikes and not matching_game_spikes:
             continue
 
         peak_db = _max_db_in_window(db_series, window_sec, start, end)
@@ -1885,8 +2025,8 @@ def build_candidate_windows(
         matching_chat = [ch for ch in chat_bursts if start <= ch["time"] <= end]
 
         valid_chars = sum(len(str(s.get("text", "")).replace(" ", "")) for s in valid_segs_in_win)
-        if valid_chars < 10 and not matching_markers and not matching_chat:
-            # Skip silent gunshot/gibberish-only windows with zero coherent dialogue
+        if valid_chars < 10 and not matching_markers and not matching_chat and len(matching_game_spikes) < 2:
+            # Skip silent/gibberish-only windows with zero coherent dialogue and minimal game action
             continue
 
         word_count = sum(max(1, len(s.get("words") or s["text"].split())) for s in valid_segs_in_win)
@@ -1898,6 +2038,7 @@ def build_candidate_windows(
                 for sp in matching_spikes[:3]
             ) * 0.35,
         )
+        game_spike_bonus = min(12.0, len(matching_game_spikes) * 2.8)
         marker_bonus = len(matching_markers) * 8.0
         chat_bonus = len(matching_chat) * 4.5
         gibberish_ratio = (
@@ -1905,12 +2046,13 @@ def build_candidate_windows(
             if all_segs_in_win
             else 0.0
         )
-        base_score = min(22.0, anchor_score) + speech_score + spike_bonus + marker_bonus + chat_bonus
-        if gibberish_ratio > 0.50 and not matching_markers:
+        base_score = min(22.0, anchor_score) + speech_score + spike_bonus + game_spike_bonus + marker_bonus + chat_bonus
+        if gibberish_ratio > 0.50 and not matching_markers and len(matching_game_spikes) < 2:
             base_score *= 0.45
         total_score = round(base_score, 2)
 
         segs_out = valid_segs_in_win or all_segs_in_win
+        source_label = "game_action" if (len(matching_game_spikes) >= 2 and not matching_spikes) else "spike_or_speech"
         raw_candidates.append(
             {
                 "start": start,
@@ -1920,11 +2062,12 @@ def build_candidate_windows(
                 "relative_db": round(peak_db - baseline_db, 2),
                 "spike_score": total_score,
                 "spike_count": len(matching_spikes),
+                "game_spike_count": len(matching_game_spikes),
                 "obs_markers": matching_markers,
                 "chat_bursts": matching_chat,
                 "transcript_text": " ".join(s["text"] for s in segs_out).strip(),
                 "segments": segs_out,
-                "source": "spike_or_speech",
+                "source": source_label,
                 "force_include": False,
             }
         )
@@ -2005,6 +2148,33 @@ def run_step1(
         logger=logger,
     )
 
+    game_wav_path: Path | None = None
+    game_spike_result: dict[str, Any] = {
+        "baseline_db": -60.0,
+        "window_seconds": float(audio_cfg.get("spike_window_seconds", 0.5)),
+        "spikes": [],
+        "active_intervals": [],
+    }
+    game_audio_order = media_info.get("game_audio_order")
+    if game_audio_order is not None and int(game_audio_order) != int(media_info["mic_audio_order"]):
+        game_wav_candidate = run_dir / "game_clean.wav"
+        extract_mic_wav(
+            video_path=video_path,
+            output_wav=game_wav_candidate,
+            mic_audio_order=int(game_audio_order),
+            sample_rate=int(audio_cfg.get("sample_rate", 16000)),
+            ffmpeg_bin=ffmpeg_bin,
+            logger=logger,
+        )
+        game_wav_path = game_wav_candidate
+        game_spike_result = detect_game_audio_events(
+            wav_path=game_wav_path,
+            window_seconds=float(audio_cfg.get("spike_window_seconds", 0.5)),
+            prominence_db=float(audio_cfg.get("game_spike_prominence_db", 6.5)),
+            min_distance_seconds=float(audio_cfg.get("game_min_spike_distance_seconds", 4.0)),
+            logger=logger,
+        )
+
     obs_markers = load_obs_markers(video_path, explicit_markers_path=markers_path)
     chat_bursts = load_chat_bursts(video_path)
 
@@ -2029,6 +2199,7 @@ def run_step1(
             spike_result=spike_result,
             min_clip_sec=float(whisper_cfg.get("min_clip_seconds", 25.0)),
             max_clip_sec=float(whisper_cfg.get("max_clip_seconds", 75.0)),
+            game_spike_result=game_spike_result,
         )
         for idx, cand in enumerate(candidates, start=1):
             cand["candidate_id"] = f"cand_{idx:02d}"
@@ -2073,14 +2244,19 @@ def run_step1(
             min_clip_sec=float(whisper_cfg.get("min_clip_seconds", 25.0)),
             max_clip_sec=float(whisper_cfg.get("max_clip_seconds", 75.0)),
             merge_gap_sec=float(whisper_cfg.get("merge_gap_seconds", 12.0)),
+            game_spike_result=game_spike_result,
         )
 
     output_payload = {
         "run_id": run_dir.name,
         "media_info": media_info,
         "mic_wav_path": str(mic_wav_path.resolve()),
+        "game_wav_path": str(game_wav_path.resolve()) if game_wav_path is not None else None,
         "baseline_db": spike_result["baseline_db"],
         "spikes": spike_result["spikes"],
+        "game_baseline_db": game_spike_result["baseline_db"],
+        "game_spikes": game_spike_result["spikes"],
+        "game_active_intervals": game_spike_result["active_intervals"],
         "obs_markers": obs_markers,
         "chat_bursts": chat_bursts,
         "transcript_segments": transcript_segments,

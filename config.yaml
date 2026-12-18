@@ -32,15 +32,18 @@ audio:
   # 1-based track index (OBS Track 1 or 3 = game/desktop audio). Falls back safely if missing.
   game_track: 3
   sample_rate: 16000
-  game_mix_volume: 0.35
+  game_mix_volume: 0.85
+  game_target_lufs: -20.0
   # Audio spike detection parameters (dB prominence above median baseline)
   spike_window_seconds: 0.5
   spike_prominence_db: 8.5
   min_spike_distance_seconds: 8.0
+  game_spike_prominence_db: 6.5
+  game_min_spike_distance_seconds: 4.0
 
 whisper:
-  # 20-30m High-Accuracy Mode: Stage 1 VAD-Demucs + Step 2b Dual-ASR (Thonburian + large-v3) + DeepSeek Pass 3 fusion
-  model_size: "large-v3-turbo"
+  # High-Accuracy Non-Turbo Mode: full large-v3 Stage 1 + Dual-ASR (Thonburian + large-v3) Step 2b + DeepSeek Pass 3
+  model_size: "large-v3"
   stage1_vocal_isolation: "auto"
   precision_model_size: "Vinxscribe/biodatlab-whisper-th-large-v3-faster"
   precision_secondary_model_size: "large-v3"
@@ -159,8 +162,9 @@ resolve_export:
   width: 1080
   height: 1920
   fps: 60
-  # Only cut true dead air > 1.5s so speech & game audio stay continuous and natural
+  # Only cut true dead air > 1.5s on speech; preserve longer action sequences (5.5s) on clutches/markers
   silence_cut_threshold_seconds: 1.5
+  action_silence_threshold_seconds: 5.5
   speech_pad_seconds: 0.25
   min_keep_segment_seconds: 1.5
   enable_teaser_cold_open: true

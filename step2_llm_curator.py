@@ -357,6 +357,8 @@ def _format_candidates_for_pass1(
         )
         source_tag = str(cand.get("source") or "audio_spike")
         extra_tags = [f"source={source_tag}"]
+        if cand.get("game_spike_count"):
+            extra_tags.append(f"game_spikes={int(cand['game_spike_count'])}")
         if cand.get("force_include"):
             extra_tags.append("MANUAL_MARKER force_include=True (MUST SELECT)")
         if cand.get("marker_note"):
@@ -378,10 +380,11 @@ def _format_candidates_for_pass1(
     return (
         f"Analyze the following {len(candidates)} stream highlight candidates. "
         "ALWAYS include any candidate marked `force_include=True`. "
-        "Prioritize moments with clear comedic payoff, witty quotes (`QUOTE_MINER`), clutch intensity, or dramatic reaction; "
-        "skip routine menu/lobby chatter or incoherent Whisper fragments. "
+        "Prioritize moments with clear comedic payoff, witty quotes (`QUOTE_MINER`), clutch intensity (`game_spikes`), or dramatic reaction; "
+        "when `game_spikes>0` or `force_include=True`, preserve silent pre-reaction combat buildup (gunfights/multikills) inside `start_time..end_time` rather than trimming to the final reaction only. "
+        "Skip routine menu/lobby chatter or incoherent Whisper fragments. "
         f"Select 1 to {max_pass1_clips} top viral moments (plus all force_include=True manual markers), tighten start_time and end_time "
-        "to remove dead air > 0.4s, identify a 1.5-2.0s teaser_segment climax, draft 3 payoff-first Thai hook_options (<= 26 chars each), "
+        "to remove long menu dead air, identify a 1.5-2.0s teaser_segment climax, draft 3 payoff-first Thai hook_options (<= 26 chars each), "
         "and generate edit_markers. Return STRICT JSON ONLY matching the schema.\n\n"
         + fb_section
         + "\n\n".join(blocks)

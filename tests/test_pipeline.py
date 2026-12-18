@@ -2009,6 +2009,83 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             self.assertTrue(s1_mock.call_args.kwargs["markers_only"])
             qm_mock.assert_not_called()
 
+    def test_multitrack_game_discord_events_timeline_preservation_and_normalized_mix(self) -> None:
+        import numpy as np
+        from scipy.io import wavfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sr = 16000
+            dur = 45.0
+            t = np.linspace(0, dur, int(sr * dur), endpoint=False)
+            # Low desktop floor (-52 dBFS) with crisp gunfire & Discord peaks (-24 dBFS) at 18s and 24s
+            rng = np.random.default_rng(7)
+            signal = rng.normal(0.0, 0.0025, size=t.shape).astype(np.float32)
+            for ts in (18.0, 24.0):
+                s_idx = int((ts - 0.6) * sr)
+                e_idx = int((ts + 0.6) * sr)
+                signal[s_idx:e_idx] += (0.09 * np.sin(2 * np.pi * 800 * t[s_idx:e_idx])).astype(np.float32)
+            game_wav = tmp / "game_clean.wav"
+            wavfile.write(str(game_wav), sr, (np.clip(signal, -1.0, 1.0) * 32767.0).astype(np.int16))
+
+            game_res = step1_audio_transcribe.detect_game_audio_events(game_wav)
+            spike_times = [sp["time"] for sp in game_res["spikes"]]
+            self.assertTrue(any(abs(st - 18.0) <= 1.0 for st in spike_times))
+            self.assertTrue(any(abs(st - 24.0) <= 1.0 for st in spike_times))
+            self.assertTrue(len(game_res["active_intervals"]) >= 2)
+
+            # Silent-mic 3-kill combat (only post-kill speech at 27..30s) still kept as candidate via game_spikes
+            segs = [{"start": 27.0, "end": 30.0, "text": "ได้ 3 สวย", "words": []}]
+            mic_res = {"baseline_db": -45.0, "window_seconds": 0.5, "db_series": [-45.0] * 90, "spikes": []}
+            cands = step1_audio_transcribe.build_candidate_windows(
+                transcript_segments=segs,
+                spike_result=mic_res,
+                video_duration=dur,
+                min_candidates=1,
+                max_candidates=4,
+                min_clip_sec=20.0,
+                max_clip_sec=40.0,
+                game_spike_result=game_res,
+            )
+            self.assertTrue(any(c["game_spike_count"] >= 2 for c in cands))
+
+            # Step 3 preserves silent-mic gunfight [18..24s] before post-kill speech [27..30s]
+            clip = {
+                "clip_id": "clip_01",
+                "start_time": 15.0,
+                "end_time": 31.0,
+                "teaser_segment": {"start": 27.0, "end": 29.0},
+                "hook_options": ["เก็บสามอย่างตึง"],
+                "force_include": False,
+                "edit_markers": [],
+            }
+            plan = step3_resolve_exporter.build_timeline_plan(
+                clip=clip,
+                transcript_segments=segs,
+                resolve_cfg={"fps": 60, "silence_cut_threshold_seconds": 1.5, "action_silence_threshold_seconds": 5.5},
+                game_active_intervals=game_res["active_intervals"],
+                game_spikes=game_res["spikes"],
+            )
+            main_segs = [s for s in plan["timeline_segments"] if not s["is_teaser"]]
+            covered_dur = sum(s["duration"] for s in main_segs)
+            self.assertGreaterEqual(covered_dur, 12.0)
+
+            # Step 4 filtergraph normalizes Track 3 Game+Discord audio cleanly relative to -14 LUFS Mic
+            fg = step4_preview_render.build_ffmpeg_filtergraph(
+                timeline_segments=plan["timeline_segments"],
+                media_info={"mic_audio_order": 1, "game_audio_order": 2},
+                obs_layout={"mode": "gameplay_only"},
+                resolve_cfg={"width": 1080, "height": 1920, "fps": 60},
+                audio_cfg={"game_mix_volume": 0.85, "game_target_lufs": -20.0},
+                render_cfg={"audio_sample_rate": 48000},
+                total_duration=plan["total_duration"],
+            )
+            self.assertIn("loudnorm=I=-20.0:TP=-2.0:LRA=11", fg)
+            self.assertIn("volume=0.85", fg)
+
+            cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+            self.assertEqual(cfg["whisper"]["model_size"], "large-v3")
+
 
 if __name__ == "__main__":
     unittest.main()

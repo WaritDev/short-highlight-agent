@@ -49,8 +49,11 @@ def _collect_active_intervals(
     speech_pad: float,
     fps: int,
     min_keep_seconds: float = 1.5,
+    game_active_intervals: list[Any] | None = None,
+    game_spikes: list[dict[str, Any]] | None = None,
+    action_silence_threshold: float = 5.5,
 ) -> list[tuple[float, float]]:
-    """Compute keep-intervals within [start_time, end_time], cutting only long silences > silence_threshold."""
+    """Compute keep-intervals within [start_time, end_time], preserving speech, game/Discord action, and markers."""
     clip_start = float(clip["start_time"])
     clip_end = float(clip["end_time"])
 
@@ -72,13 +75,50 @@ def _collect_active_intervals(
             if se > ss:
                 raw_spans.append((ss, se))
 
-    # Preserve moments around edit_markers (e.g. silent facial reactions / SFX hits)
+    # Preserve silent-mic gameplay & Discord teammate audio intervals from Track 3
+    has_game_activity = False
+    for item in game_active_intervals or []:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        gs, ge = float(item[0]), float(item[1])
+        if ge <= clip_start or gs >= clip_end:
+            continue
+        cs = clamp(gs, clip_start, clip_end)
+        ce = clamp(ge, clip_start, clip_end)
+        if ce > cs:
+            raw_spans.append((cs, ce))
+            has_game_activity = True
+
+    for sp in game_spikes or []:
+        if not isinstance(sp, dict) or sp.get("time") is None:
+            continue
+        st = float(sp["time"])
+        if st < clip_start - 1.5 or st > clip_end + 1.5:
+            continue
+        cs = clamp(st - 2.0, clip_start, clip_end)
+        ce = clamp(st + 1.5, clip_start, clip_end)
+        if ce > cs:
+            raw_spans.append((cs, ce))
+            has_game_activity = True
+
+    # Preserve moments around edit_markers (e.g. silent facial reactions / SFX hits) & OBS manual markers
     for mk in clip.get("edit_markers") or []:
         ts = clamp(float(mk["timestamp"]), clip_start, clip_end)
         raw_spans.append((max(clip_start, ts - 0.65), min(clip_end, ts + 0.65)))
+    for mk in clip.get("obs_markers") or []:
+        if isinstance(mk, dict) and mk.get("time") is not None:
+            ts = clamp(float(mk["time"]), clip_start, clip_end)
+            raw_spans.append((max(clip_start, ts - 3.0), min(clip_end, ts + 2.0)))
 
     if not raw_spans:
         return [(quantize_seconds(clip_start, fps), quantize_seconds(clip_end, fps))]
+
+    # Manual-marker clutches & active Track 3 gunfights keep tactical 2-5s peeks unbroken
+    effective_silence = (
+        max(silence_threshold, action_silence_threshold)
+        if (clip.get("force_include") or has_game_activity)
+        else silence_threshold
+    )
 
     padded = sorted(
         (max(clip_start, s - speech_pad), min(clip_end, e + speech_pad))
@@ -87,7 +127,7 @@ def _collect_active_intervals(
 
     merged: list[list[float]] = [[padded[0][0], padded[0][1]]]
     for s, e in padded[1:]:
-        if (s - merged[-1][1]) <= silence_threshold:
+        if (s - merged[-1][1]) <= effective_silence:
             merged[-1][1] = max(merged[-1][1], e)
         else:
             merged.append([s, e])
@@ -99,7 +139,7 @@ def _collect_active_intervals(
             extra = (min_keep_seconds - (e - s)) / 2.0
             s = max(clip_start, s - extra)
             e = min(clip_end, e + extra)
-        if smoothed and (s - smoothed[-1][1]) <= max(0.35, silence_threshold * 0.5):
+        if smoothed and (s - smoothed[-1][1]) <= max(0.35, effective_silence * 0.5):
             smoothed[-1][1] = max(smoothed[-1][1], e)
         else:
             smoothed.append([s, e])
@@ -377,10 +417,13 @@ def build_timeline_plan(
     clip: dict[str, Any],
     transcript_segments: list[dict[str, Any]],
     resolve_cfg: dict[str, Any],
+    game_active_intervals: list[Any] | None = None,
+    game_spikes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the complete frame-quantized timeline edit plan (teaser + jump-cuts + markers + subs)."""
     fps = int(resolve_cfg.get("fps", 60))
     silence_threshold = float(resolve_cfg.get("silence_cut_threshold_seconds", 1.5))
+    action_silence_threshold = float(resolve_cfg.get("action_silence_threshold_seconds", 5.5))
     speech_pad = float(resolve_cfg.get("speech_pad_seconds", 0.25))
     min_keep = float(resolve_cfg.get("min_keep_segment_seconds", 1.5))
     enable_teaser = bool(resolve_cfg.get("enable_teaser_cold_open", True))
@@ -392,6 +435,9 @@ def build_timeline_plan(
         speech_pad=speech_pad,
         fps=fps,
         min_keep_seconds=min_keep,
+        game_active_intervals=game_active_intervals,
+        game_spikes=game_spikes,
+        action_silence_threshold=action_silence_threshold,
     )
 
     timeline_segments: list[dict[str, Any]] = []
@@ -983,6 +1029,8 @@ def run_step3(
     date_tag = date_prefix or dt.datetime.now().strftime("%Y-%m-%d")
     media_info = step1_data["media_info"]
     transcript_segments = step1_data.get("transcript_segments") or []
+    game_active_intervals = step1_data.get("game_active_intervals") or []
+    game_spikes = step1_data.get("game_spikes") or []
     selected_clips = step2_data.get("selected_clips") or []
 
     exported_packages: list[dict[str, Any]] = []
@@ -996,6 +1044,8 @@ def run_step3(
             clip=clip,
             transcript_segments=transcript_segments,
             resolve_cfg=resolve_cfg,
+            game_active_intervals=game_active_intervals,
+            game_spikes=game_spikes,
         )
 
         clip_obs_layout = clip.get("obs_layout")
