@@ -2819,6 +2819,116 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
         for i in range(len(ev_times) - 1):
             self.assertLessEqual(ev_times[i][1], ev_times[i + 1][0])
 
+    def test_hook_zoom_choreography_onset_sync_and_borderless_filtergraph(self) -> None:
+        cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+        hz = step4_preview_render.resolve_hook_zoom_config(cfg["render"])
+        self.assertTrue(hz["enabled"])
+        self.assertEqual(hz["easing_curve"], "exp_ease_out")
+        self.assertAlmostEqual(hz["zoom_peak"], 1.18)
+        self.assertAlmostEqual(hz["zoom_settle"], 1.04)
+        self.assertAlmostEqual(hz["max_scale"], 1.28)
+        self.assertAlmostEqual(hz["sfx_gain_db"], -16.0)
+
+        # Clamping guardrails for oversized zoom_peak
+        clamped = step4_preview_render.resolve_hook_zoom_config(
+            {"hook_zoom": {"zoom_peak": 1.65, "max_scale": 1.25, "sfx_gain_db": -14.0}}
+        )
+        self.assertLessEqual(clamped["zoom_peak"], 1.25)
+        self.assertAlmostEqual(clamped["sfx_gain_db"], -14.0)
+
+        # 1. Step 3 leading silence trim + crosshair focal mapping when webcam shifts gameplay_crop right
+        obs_layout_left_cam = {
+            "source_width": 1920,
+            "source_height": 1080,
+            "mode": "split_webcam",
+            "gameplay_crop": {"x": 558, "y": 0, "w": 1080, "h": 1080},
+            "webcam_crop": {"x": 0, "y": 124, "w": 550, "h": 308},
+            "split_top_height": 1260,
+            "split_bottom_height": 660,
+        }
+        clip = {
+            "clip_id": "clip_hook",
+            "category": "intense_clutch",
+            "scene_type": "active_gameplay",
+            "start_time": 100.0,
+            "end_time": 115.0,
+            "teaser_segment": {"start": 109.0, "end": 111.2},
+            "hook_options": ["คลัตช์ 1v3"],
+            "edit_markers": [],
+        }
+        t_segs = [
+            {
+                "start": 109.45,
+                "end": 111.10,
+                "text": "ยิงหัวแตก",
+                "words": [{"start": 109.50, "end": 109.85, "word": "ยิงหัวแตก"}],
+            }
+        ]
+        plan = step3_resolve_exporter.build_timeline_plan(
+            clip=clip,
+            transcript_segments=t_segs,
+            resolve_cfg=cfg["resolve_export"],
+            render_cfg=cfg["render"],
+            spikes=[{"time": 109.52, "db": -3.0}],
+            obs_layout=obs_layout_left_cam,
+        )
+        # Leading dead air [109.0 .. 109.42] trimmed cleanly before opening onset
+        self.assertGreater(plan["timeline_segments"][0]["source_start"], 109.30)
+        choreo = plan["hook_choreography"]
+        self.assertEqual(choreo["focal_layer"], "gameplay")
+        self.assertLess(choreo["anchor_xy"][0], 0.42)  # Crosshair x=960 sits left-of-center inside shifted crop
+        self.assertGreaterEqual(choreo["onset_time"], 0.18)
+        self.assertLessEqual(choreo["onset_time"], 0.45)
+
+        # Banter/fail highlights focus webcam facecam anchor
+        banter_plan = step3_resolve_exporter.build_timeline_plan(
+            clip={**clip, "category": "funny_fail"},
+            transcript_segments=t_segs,
+            resolve_cfg=cfg["resolve_export"],
+            render_cfg=cfg["render"],
+            obs_layout=obs_layout_left_cam,
+        )
+        self.assertEqual(banter_plan["hook_choreography"]["focal_layer"], "webcam")
+
+        # 2. Step 4 filtergraph: zoompan 2x supersampling, exp ease-out, borderless clip pan, polish & -16dB SFX
+        with tempfile.TemporaryDirectory() as td:
+            sfx_dir = Path(td)
+            (sfx_dir / "whoosh.wav").write_bytes(b"RIFF")
+            (sfx_dir / "boom.wav").write_bytes(b"RIFF")
+            sfx_events = step4_preview_render.collect_sfx_events(
+                sfx_dir=sfx_dir,
+                timeline_markers=plan["timeline_markers"],
+                total_duration=plan["total_duration"],
+                teaser_end=plan["timeline_segments"][0]["timeline_end"],
+                include_hook_sfx=True,
+                hook_onset_time=choreo["onset_time"],
+            )
+            self.assertEqual(sfx_events[0][1].name, "whoosh.wav")
+            self.assertLessEqual(sfx_events[0][0], 0.22)
+
+            fg = step4_preview_render.build_ffmpeg_filtergraph(
+                timeline_segments=plan["timeline_segments"],
+                media_info={"mic_audio_order": 1, "game_audio_order": None},
+                obs_layout=obs_layout_left_cam,
+                resolve_cfg=cfg["resolve_export"],
+                audio_cfg={"game_mix_volume": 0.35},
+                render_cfg=cfg["render"],
+                total_duration=plan["total_duration"],
+                sfx_events=sfx_events,
+                timeline_markers=plan["timeline_markers"],
+                hook_choreography=choreo,
+            )
+            self.assertIn("zoompan=z='min(1.280,max(1,", fg)
+            self.assertIn("1-exp(-6*clip((it-", fg)
+            self.assertIn("x='clip(", fg)
+            self.assertIn("0,iw-iw/zoom)':y='clip(", fg)
+            self.assertIn("eq=brightness='", fg)
+            self.assertIn("vignette=angle=0.2400:enable='between(t,", fg)
+            self.assertIn("[vtop_hout][vtop_rout]concat=n=2:v=1:a=0", fg)
+            self.assertIn("volume=-16.0dB", fg)
+            # Subtitles stay locked AFTER [vlayout] composition
+            self.assertIn("[vlayout]setsar=1,fps=60,ass=preview_burn.ass", fg)
+
 
 if __name__ == "__main__":
     unittest.main()

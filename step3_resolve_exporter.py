@@ -898,6 +898,146 @@ def _build_timeline_subtitles(
     return phrases
 
 
+def _find_first_onset_in_range(
+    range_start: float,
+    range_end: float,
+    transcript_segments: list[dict[str, Any]],
+    spikes: list[dict[str, Any]] | None = None,
+    game_spikes: list[dict[str, Any]] | None = None,
+) -> float | None:
+    """Return earliest spoken word, mic spike, or game transient inside [range_start, range_end]."""
+    candidates: list[float] = []
+    for seg in transcript_segments:
+        if float(seg.get("end", 0.0)) <= range_start or float(seg.get("start", 0.0)) >= range_end:
+            continue
+        words = seg.get("words") or []
+        if words:
+            for w in words:
+                ws = float(w.get("start", seg["start"]))
+                we = float(w.get("end", seg["end"]))
+                if we > range_start and ws < range_end:
+                    candidates.append(max(range_start, ws))
+                    break
+        else:
+            candidates.append(max(range_start, float(seg["start"])))
+
+    for group in (spikes or [], game_spikes or []):
+        for sp in group:
+            if not isinstance(sp, dict) or sp.get("time") is None:
+                continue
+            st = float(sp["time"])
+            if range_start <= st <= range_end:
+                candidates.append(st)
+    return min(candidates) if candidates else None
+
+
+def _map_source_point_to_pane(
+    src_x: float,
+    src_y: float,
+    crop: dict[str, Any],
+    out_w: int,
+    pane_h: int,
+    y_anchor: float = 0.50,
+) -> list[float]:
+    """Map a source-frame coordinate into clamped normalized [0.18..0.82] pane space."""
+    cw = max(1.0, float(crop.get("w", out_w)))
+    ch = max(1.0, float(crop.get("h", pane_h)))
+    cx = float(crop.get("x", 0.0))
+    cy = float(crop.get("y", 0.0))
+    scale = max(float(out_w) / cw, float(pane_h) / ch)
+    off_x = max(0.0, (cw * scale - out_w) * 0.5)
+    off_y = max(0.0, (ch * scale - pane_h) * y_anchor)
+    px = (src_x - cx) * scale - off_x
+    py = (src_y - cy) * scale - off_y
+    return [
+        round(clamp(px / max(1.0, float(out_w)), 0.18, 0.82), 4),
+        round(clamp(py / max(1.0, float(pane_h)), 0.18, 0.82), 4),
+    ]
+
+
+def _compute_hook_choreography(
+    clip: dict[str, Any],
+    timeline_segments: list[dict[str, Any]],
+    subtitles: list[dict[str, Any]],
+    obs_layout: dict[str, Any] | None,
+    spikes: list[dict[str, Any]] | None,
+    game_spikes: list[dict[str, Any]] | None,
+    render_cfg: dict[str, Any] | None,
+    resolve_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Determine opening snap onset (0.0-0.5s) and focal-point anchor for Step 4 hook choreography."""
+    hz_cfg = (render_cfg or {}).get("hook_zoom") or {}
+    default_snap = float(clamp(float(hz_cfg.get("snap_duration", 0.36)), 0.15, 0.60))
+    raw_anchor = hz_cfg.get("anchor_xy") or [0.50, 0.46]
+    default_anchor = [
+        round(clamp(float(raw_anchor[0]) if len(raw_anchor) >= 1 else 0.50, 0.15, 0.85), 4),
+        round(clamp(float(raw_anchor[1]) if len(raw_anchor) >= 2 else 0.46, 0.15, 0.85), 4),
+    ]
+
+    # Sync peak lock onto earliest audio/speech/gameplay transient near opening Frame 1
+    onset_candidates: list[float] = []
+    if subtitles:
+        first_sub_start = float(subtitles[0].get("start", 0.0))
+        if 0.02 <= first_sub_start <= 0.55:
+            onset_candidates.append(first_sub_start + 0.12)
+
+    if timeline_segments:
+        seg0 = timeline_segments[0]
+        s0, e0 = float(seg0["source_start"]), float(seg0["source_end"])
+        for group in (game_spikes or [], spikes or []):
+            for sp in group:
+                if not isinstance(sp, dict) or sp.get("time") is None:
+                    continue
+                st = float(sp["time"])
+                if s0 <= st <= min(e0, s0 + 0.55):
+                    onset_candidates.append(float(seg0["timeline_start"]) + (st - s0))
+
+    if onset_candidates:
+        valid = [c for c in onset_candidates if 0.12 <= c <= 0.55]
+        onset_time = round(clamp(min(valid) if valid else default_snap, 0.18, 0.45), 3)
+    else:
+        onset_time = round(default_snap, 3)
+
+    # Focal-point selection: facecam reaction on banter/fails/IRL vs gameplay crosshair on action/clutch
+    layout = obs_layout or {}
+    mode = str(layout.get("mode", "split_webcam"))
+    scene_type = str(clip.get("scene_type", "active_gameplay")).lower()
+    category = str(clip.get("category", "intense_clutch")).lower()
+    has_webcam = mode == "split_webcam" and isinstance(layout.get("webcam_crop"), dict)
+
+    out_w = int(resolve_cfg.get("width", 1080))
+    top_h = int(layout.get("split_top_height", 1260))
+    bot_h = max(240, int(resolve_cfg.get("height", 1920)) - top_h)
+
+    if mode == "fullscreen_cam":
+        return {"onset_time": onset_time, "focal_layer": "gameplay", "anchor_xy": [0.50, 0.40]}
+
+    if has_webcam and (scene_type == "irl_chatting" or category == "funny_fail"):
+        wc_crop = layout["webcam_crop"]
+        wc_src_x = float(wc_crop.get("x", 0.0)) + float(wc_crop.get("w", 1.0)) * 0.50
+        wc_src_y = float(wc_crop.get("y", 0.0)) + float(wc_crop.get("h", 1.0)) * 0.40
+        wc_anchor = _map_source_point_to_pane(wc_src_x, wc_src_y, wc_crop, out_w, bot_h, y_anchor=0.40)
+        return {"onset_time": onset_time, "focal_layer": "webcam", "anchor_xy": wc_anchor}
+
+    gp_crop = layout.get("gameplay_crop") if isinstance(layout.get("gameplay_crop"), dict) else None
+    src_w = float(layout.get("source_width", 1920))
+    src_h = float(layout.get("source_height", 1080))
+    if gp_crop:
+        target_h = top_h if mode == "split_webcam" else int(resolve_cfg.get("height", 1920))
+        gp_anchor = _map_source_point_to_pane(
+            src_x=src_w * default_anchor[0],
+            src_y=src_h * default_anchor[1],
+            crop=gp_crop,
+            out_w=out_w,
+            pane_h=target_h,
+            y_anchor=0.50,
+        )
+    else:
+        gp_anchor = default_anchor
+
+    return {"onset_time": onset_time, "focal_layer": "gameplay", "anchor_xy": gp_anchor}
+
+
 def build_timeline_plan(
     clip: dict[str, Any],
     transcript_segments: list[dict[str, Any]],
@@ -905,6 +1045,8 @@ def build_timeline_plan(
     game_active_intervals: list[Any] | None = None,
     game_spikes: list[dict[str, Any]] | None = None,
     render_cfg: dict[str, Any] | None = None,
+    spikes: list[dict[str, Any]] | None = None,
+    obs_layout: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the complete frame-quantized timeline edit plan (teaser + jump-cuts + markers + subs)."""
     fps = int(resolve_cfg.get("fps", 60))
@@ -913,6 +1055,8 @@ def build_timeline_plan(
     speech_pad = float(resolve_cfg.get("speech_pad_seconds", 0.25))
     min_keep = float(resolve_cfg.get("min_keep_segment_seconds", 1.5))
     enable_teaser = bool(resolve_cfg.get("enable_teaser_cold_open", True))
+    hz_cfg = (render_cfg or {}).get("hook_zoom") or {}
+    trim_lead = bool(hz_cfg.get("enabled", True)) and bool(hz_cfg.get("trim_leading_silence", True))
 
     keep_intervals = _collect_active_intervals(
         clip=clip,
@@ -926,6 +1070,16 @@ def build_timeline_plan(
         action_silence_threshold=action_silence_threshold,
     )
 
+    # Trim dead opening frames before Frame 1 speech/action onset
+    lead_preroll = 0.08
+    if trim_lead and keep_intervals and not (enable_teaser and (clip.get("teaser_segment") or {}).get("start") is not None):
+        s0, e0 = keep_intervals[0]
+        first_onset = _find_first_onset_in_range(s0, e0, transcript_segments, spikes=spikes, game_spikes=game_spikes)
+        if first_onset is not None and (first_onset - s0) > 0.14:
+            trimmed_s0 = quantize_seconds(first_onset - lead_preroll, fps)
+            if (e0 - trimmed_s0) >= max(0.8, min_keep * 0.6):
+                keep_intervals[0] = (max(s0, trimmed_s0), e0)
+
     timeline_segments: list[dict[str, Any]] = []
     cursor = 0.0
 
@@ -933,6 +1087,12 @@ def build_timeline_plan(
     if enable_teaser and teaser.get("start") is not None and teaser.get("end") is not None:
         t_start = quantize_seconds(float(teaser["start"]), fps)
         t_end = quantize_seconds(float(teaser["end"]), fps)
+        if trim_lead and (t_end - t_start) > 0.9:
+            teaser_onset = _find_first_onset_in_range(t_start, t_end, transcript_segments, spikes=spikes, game_spikes=game_spikes)
+            if teaser_onset is not None and (teaser_onset - t_start) > 0.14:
+                trimmed_t = quantize_seconds(teaser_onset - lead_preroll, fps)
+                if (t_end - trimmed_t) >= 0.85:
+                    t_start = max(t_start, trimmed_t)
         if t_end - t_start >= 0.5:
             t_dur = round(t_end - t_start, 6)
             timeline_segments.append(
@@ -997,6 +1157,16 @@ def build_timeline_plan(
 
     style_cfg = resolve_subtitle_style_config(render_cfg, resolve_cfg)
     subtitles = _build_timeline_subtitles(clip, timeline_segments, transcript_segments, style_cfg=style_cfg)
+    hook_choreography = _compute_hook_choreography(
+        clip=clip,
+        timeline_segments=timeline_segments,
+        subtitles=subtitles,
+        obs_layout=obs_layout,
+        spikes=spikes,
+        game_spikes=game_spikes,
+        render_cfg=render_cfg,
+        resolve_cfg=resolve_cfg,
+    )
 
     return {
         "clip_id": clip["clip_id"],
@@ -1006,6 +1176,7 @@ def build_timeline_plan(
         "timeline_markers": timeline_markers,
         "subtitles": subtitles,
         "hook_title": hooks[0],
+        "hook_choreography": hook_choreography,
     }
 
 
@@ -1593,6 +1764,7 @@ def run_step3(
     date_tag = date_prefix or dt.datetime.now().strftime("%Y-%m-%d")
     media_info = step1_data["media_info"]
     transcript_segments = step1_data.get("transcript_segments") or []
+    spikes = step1_data.get("spikes") or []
     game_active_intervals = step1_data.get("game_active_intervals") or []
     game_spikes = step1_data.get("game_spikes") or []
     selected_clips = step2_data.get("selected_clips") or []
@@ -1603,15 +1775,6 @@ def run_step3(
         package_name = f"{date_tag}_{clip_id}"
         package_dir = resolve_root / package_name
         package_dir.mkdir(parents=True, exist_ok=True)
-
-        timeline_plan = build_timeline_plan(
-            clip=clip,
-            transcript_segments=transcript_segments,
-            resolve_cfg=resolve_cfg,
-            game_active_intervals=game_active_intervals,
-            game_spikes=game_spikes,
-            render_cfg=render_cfg,
-        )
 
         clip_obs_layout = clip.get("obs_layout")
         if not isinstance(clip_obs_layout, dict):
@@ -1630,6 +1793,17 @@ def run_step3(
                 if logger:
                     logger.warning("Dynamic layout detection failed for %s (%s); using config obs_layout.", clip_id, exc)
                 clip_obs_layout = obs_layout
+
+        timeline_plan = build_timeline_plan(
+            clip=clip,
+            transcript_segments=transcript_segments,
+            resolve_cfg=resolve_cfg,
+            game_active_intervals=game_active_intervals,
+            game_spikes=game_spikes,
+            render_cfg=render_cfg,
+            spikes=spikes,
+            obs_layout=clip_obs_layout,
+        )
 
         fcpxml_str = generate_fcpxml(
             project_name=package_name,

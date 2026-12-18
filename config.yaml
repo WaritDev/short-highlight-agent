@@ -247,6 +247,25 @@ render:
   hook_font_size: 46
   hook_margin_y: 195
   hook_duration_seconds: 3.0
+  # Opening Hook Zoom & Motion Choreography (first 0.0s-3.0s)
+  hook_zoom:
+    enabled: true
+    hook_duration: 2.20          # Total hook choreography span inside first 3.0s
+    snap_duration: 0.36          # Crisp ease-out snap-in (0.0s .. 0.36s)
+    settle_duration: 1.35        # Slow micro-creep settle (0.36s .. 1.71s)
+    return_duration: 0.45        # Smooth ease-back to 1.00x (1.71s .. 2.16s)
+    zoom_start: 1.00
+    zoom_peak: 1.18              # Snap peak (1.15x - 1.25x)
+    zoom_settle: 1.04            # Gentle settle / micro-creep end zoom
+    max_scale: 1.28              # Hard anti-fatigue & sharpness cap
+    easing_curve: "exp_ease_out" # "exp_ease_out" | "cubic_ease_out"
+    anchor_xy: [0.50, 0.46]      # Normalized focal anchor inside target pane (auto-tracks crosshair/face)
+    sfx_enabled: true
+    sfx_gain_db: -16.0           # Low-mix hook whoosh/impact level (-14dB to -18dB)
+    polish_enabled: true         # Subtle 2-4 frame snap-in flash & vignette fade
+    polish_flash_strength: 0.055
+    polish_vignette_angle: 0.24
+    trim_leading_silence: true   # Trim leading dead silence so Frame 1 starts on action/speech onset
   # Royalty-free TikTok meme BGM (ducked under voice via sidechaincompress) & SFX hits
   bgm_enabled: true
   bgm_volume: 0.16
