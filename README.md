@@ -83,6 +83,9 @@ python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stre
 # Dry-run without sending Telegram or deleting files
 python main_pipeline.py --config config.yaml --dry-run
 
+# Clean up expired (>7 days) processed streams, Output_Shorts, Resolve_Imports, and Workspace runs
+python main_pipeline.py --config config.yaml --cleanup-only
+
 # Supply a manual marker file alongside automatic spike + Quote Miner detection
 python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stream_test.mkv" --markers my_markers.txt --skip-lock-check
 

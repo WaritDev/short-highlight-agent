@@ -220,4 +220,10 @@ telegram:
 cleanup:
   enabled: true
   retention_days: 7
+  highlight_retention_days: 7
+  resolve_retention_days: 7
+  workspace_retention_days: 7
+  cleanup_highlights: true
+  cleanup_resolve_imports: true
+  cleanup_workspace: true
   dry_run: false

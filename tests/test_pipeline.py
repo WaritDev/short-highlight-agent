@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 import types
 import unittest
 import xml.etree.ElementTree as ET
@@ -938,6 +939,102 @@ class TestMainPipelineAndCleanup(unittest.TestCase):
             self.assertFalse(old_processed.exists())
             self.assertTrue(old_unprocessed.exists())
             self.assertTrue(recent_processed.exists())
+
+    def test_storage_hygiene_highlights_resolve_workspace_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_test_config(tmp)
+            videos_dir = cfg["resolved_paths"]["raw_videos_dir"]
+            history_path = cfg["resolved_paths"]["history_file"]
+            out_dir = cfg["resolved_paths"]["output_shorts_dir"]
+            resolve_dir = cfg["resolved_paths"]["resolve_imports_dir"]
+            ws_dir = cfg["resolved_paths"]["workspace_dir"]
+
+            old_hl = out_dir / "2026-12-01_clip_01.mp4"
+            recent_hl = out_dir / "2026-12-18_clip_01.mp4"
+            old_hl.write_bytes(b"OLDMP4")
+            recent_hl.write_bytes(b"NEWMP4")
+
+            old_res_dir = resolve_dir / "2026-12-01_clip_01"
+            old_res_dir.mkdir(parents=True)
+            old_res_file = old_res_dir / "clip.fcpxml"
+            old_res_file.write_text("<fcpxml/>", encoding="utf-8")
+
+            # Folder itself is old, but contains a recently edited file -> must be preserved!
+            active_res_dir = resolve_dir / "2026-12-01_edited_recently"
+            active_res_dir.mkdir(parents=True)
+            recent_res_file = active_res_dir / "clip.fcpxml"
+            recent_res_file.write_text("<fcpxml/>", encoding="utf-8")
+
+            old_ws_dir = ws_dir / "20261201_020000"
+            old_ws_dir.mkdir(parents=True)
+            old_ws_file = old_ws_dir / "step1_output.json"
+            old_ws_file.write_text("{}", encoding="utf-8")
+
+            current_ws_dir = ws_dir / "20261201_active_run"
+            current_ws_dir.mkdir(parents=True)
+            current_ws_file = current_ws_dir / "step1_output.json"
+            current_ws_file.write_text("{}", encoding="utf-8")
+
+            # Protected metadata files must never be removed even if backdated
+            protected_hist = ws_dir / "processed_history.json"
+            protected_hist.write_text("{}", encoding="utf-8")
+
+            ten_days_ago = time.time() - (10 * 86400)
+            for p in (old_hl, old_res_file, old_res_dir, active_res_dir, old_ws_file, old_ws_dir, current_ws_file, current_ws_dir, protected_hist):
+                os.utime(p, (ten_days_ago, ten_days_ago))
+
+            # 1. Dry-run reports all 3 expired targets without deleting anything
+            dry_hits = main_pipeline.enforce_storage_hygiene(
+                videos_dir, history_path, cfg, dry_run_override=True, active_run_dir=current_ws_dir
+            )
+            self.assertEqual(set(dry_hits), {old_hl, old_res_dir, old_ws_dir})
+            self.assertTrue(old_hl.exists())
+            self.assertTrue(old_res_dir.exists())
+            self.assertTrue(old_ws_dir.exists())
+
+            # 2. cleanup_highlights=False preserves old_hl while cleaning expired Resolve & Workspace dirs
+            cfg["cleanup"] = {
+                "enabled": True,
+                "retention_days": 7,
+                "highlight_retention_days": 7,
+                "resolve_retention_days": 7,
+                "workspace_retention_days": 7,
+                "cleanup_highlights": False,
+                "cleanup_resolve_imports": True,
+                "cleanup_workspace": True,
+                "dry_run": False,
+            }
+            deleted_no_hl = main_pipeline.enforce_storage_hygiene(
+                videos_dir, history_path, cfg, active_run_dir=current_ws_dir
+            )
+            self.assertEqual(set(deleted_no_hl), {old_res_dir, old_ws_dir})
+            self.assertTrue(old_hl.exists())
+            self.assertFalse(old_res_dir.exists())
+            self.assertFalse(old_ws_dir.exists())
+            self.assertTrue(active_res_dir.exists())
+            self.assertTrue(current_ws_dir.exists())
+            self.assertTrue(protected_hist.exists())
+
+            # 3. Enabling cleanup_highlights deletes old_hl while keeping recent_hl
+            cfg["cleanup"]["cleanup_highlights"] = True
+            deleted_hl = main_pipeline.enforce_storage_hygiene(
+                videos_dir, history_path, cfg, active_run_dir=current_ws_dir
+            )
+            self.assertEqual(deleted_hl, [old_hl])
+            self.assertFalse(old_hl.exists())
+            self.assertTrue(recent_hl.exists())
+
+            # 4. Verify live config.yaml cleanup defaults
+            live_cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+            self.assertEqual(live_cfg["cleanup"]["retention_days"], 7)
+            self.assertEqual(live_cfg["cleanup"]["highlight_retention_days"], 7)
+            self.assertEqual(live_cfg["cleanup"]["resolve_retention_days"], 7)
+            self.assertEqual(live_cfg["cleanup"]["workspace_retention_days"], 7)
+            self.assertTrue(live_cfg["cleanup"]["cleanup_highlights"])
+            self.assertTrue(live_cfg["cleanup"]["cleanup_resolve_imports"])
+            self.assertTrue(live_cfg["cleanup"]["cleanup_workspace"])
+            self.assertFalse(live_cfg["cleanup"]["dry_run"])
 
     def test_telegram_html_escaping_and_crop_helper(self) -> None:
         html_msg = main_pipeline.build_telegram_report_html(

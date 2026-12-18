@@ -16,10 +16,12 @@ import datetime as dt
 import html
 import json
 import logging
+import os
+import shutil
 import socket
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from feedback_memory import (
     build_clip_feedback_markup,
@@ -252,62 +254,210 @@ def send_telegram_delivery(
     return True
 
 
+_PROTECTED_STORAGE_NAMES = {
+    "processed_history.json",
+    "delivered_clips.jsonl",
+    "feedback_memory.jsonl",
+    "personal_glossary.json",
+    "logs",
+}
+
+
+def _path_latest_mtime(path: Path) -> float | None:
+    """Return the newest mtime across a file or directory tree, or None if unreadable."""
+    try:
+        latest = path.stat().st_mtime
+    except OSError:
+        return None
+    if path.is_dir():
+        for root, dirs, files in os.walk(path):
+            root_path = Path(root)
+            for name in (*dirs, *files):
+                try:
+                    mtime = (root_path / name).stat().st_mtime
+                    if mtime > latest:
+                        latest = mtime
+                except OSError:
+                    continue
+    return latest
+
+
+def _delete_expired_item(
+    target: Path,
+    dry_run: bool,
+    label: str,
+    retention_days: float,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Unlink an expired file or rmtree an expired directory, honoring dry_run."""
+    if dry_run:
+        if logger:
+            logger.info("[DRY-RUN] Would delete expired %s: %s", label, target)
+        return True
+    try:
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+        if logger:
+            logger.info("Deleted expired %s (>%.0fd): %s", label, retention_days, target.name)
+        return True
+    except OSError as exc:
+        if logger:
+            logger.warning("Failed to delete expired %s %s: %s", label, target, exc)
+        return False
+
+
+def _cleanup_expired_files(
+    target_dir: Path | None,
+    extensions: set[str],
+    retention_days: float,
+    dry_run: bool,
+    label: str,
+    logger: logging.Logger | None = None,
+    extra_check: Callable[[Path], bool] | None = None,
+) -> list[Path]:
+    """Delete expired unlocked files matching extensions (and optional extra_check) in target_dir."""
+    if target_dir is None or not target_dir.exists() or not target_dir.is_dir():
+        return []
+    cutoff_epoch = time.time() - (retention_days * 86400.0)
+    deleted: list[Path] = []
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.is_file() or entry.name in _PROTECTED_STORAGE_NAMES:
+            continue
+        if entry.suffix.lower() not in extensions:
+            continue
+        mtime = _path_latest_mtime(entry)
+        if mtime is None or mtime >= cutoff_epoch:
+            continue
+        if extra_check is not None and not extra_check(entry):
+            continue
+        if not is_file_unlocked(entry, lock_check_seconds=0.0, logger=logger):
+            continue
+        if _delete_expired_item(entry, dry_run=dry_run, label=label, retention_days=retention_days, logger=logger):
+            deleted.append(entry)
+    return deleted
+
+
+def _cleanup_expired_dirs(
+    target_dir: Path | None,
+    retention_days: float,
+    dry_run: bool,
+    label: str,
+    logger: logging.Logger | None = None,
+    excluded_dirs: list[Path] | None = None,
+) -> list[Path]:
+    """Delete expired subdirectories in target_dir whose latest descendant mtime is older than retention_days."""
+    if target_dir is None or not target_dir.exists() or not target_dir.is_dir():
+        return []
+    resolved_excludes: set[Path] = set()
+    for ex in excluded_dirs or []:
+        try:
+            resolved_excludes.add(ex.resolve())
+        except OSError:
+            resolved_excludes.add(ex)
+
+    cutoff_epoch = time.time() - (retention_days * 86400.0)
+    deleted: list[Path] = []
+    for entry in sorted(target_dir.iterdir()):
+        if not entry.is_dir() or entry.is_symlink() or entry.name in _PROTECTED_STORAGE_NAMES:
+            continue
+        try:
+            if entry.resolve() in resolved_excludes:
+                continue
+        except OSError:
+            pass
+        mtime = _path_latest_mtime(entry)
+        if mtime is None or mtime >= cutoff_epoch:
+            continue
+        if _delete_expired_item(entry, dry_run=dry_run, label=label, retention_days=retention_days, logger=logger):
+            deleted.append(entry)
+    return deleted
+
+
 def enforce_storage_hygiene(
     videos_dir: Path,
     history_path: Path,
     config: dict[str, Any],
     dry_run_override: bool = False,
     logger: logging.Logger | None = None,
+    active_run_dir: Path | None = None,
 ) -> list[Path]:
-    """Delete raw .mkv/.mp4 files older than retention_days ONLY if verified in processed_history.json."""
+    """Delete expired processed streams and generated highlight/Resolve/Workspace artifacts."""
     cleanup_cfg = config.get("cleanup", {})
     if not bool(cleanup_cfg.get("enabled", True)):
         return []
 
-    if not videos_dir.exists():
-        return []
-
     retention_days = float(cleanup_cfg.get("retention_days", 7))
+    highlight_days = float(cleanup_cfg.get("highlight_retention_days", retention_days))
+    resolve_days = float(cleanup_cfg.get("resolve_retention_days", retention_days))
+    workspace_days = float(cleanup_cfg.get("workspace_retention_days", retention_days))
     dry_run = dry_run_override or bool(cleanup_cfg.get("dry_run", False))
     extensions = {ext.lower() for ext in config.get("ingestion", {}).get("extensions", [".mkv", ".mp4"])}
+    resolved_paths = config.get("resolved_paths") or {}
 
     history = load_history(history_path)
-    cutoff_epoch = time.time() - (retention_days * 86400.0)
-    deleted: list[Path] = []
 
-    for entry in sorted(videos_dir.iterdir()):
-        if not entry.is_file() or entry.suffix.lower() not in extensions:
-            continue
-        try:
-            stat = entry.stat()
-        except OSError:
-            continue
+    def _is_verified_stream(entry: Path) -> bool:
+        if is_video_processed(history, entry):
+            return True
+        if logger:
+            logger.info(
+                "Cleanup skipped (not yet recorded as completed in processed_history.json): %s",
+                entry.name,
+            )
+        return False
 
-        if stat.st_mtime >= cutoff_epoch:
-            continue
-        if not is_video_processed(history, entry):
-            if logger:
-                logger.info(
-                    "Cleanup skipped (not yet recorded as completed in processed_history.json): %s",
-                    entry.name,
-                )
-            continue
-        if not is_file_unlocked(entry, lock_check_seconds=0.0, logger=logger):
-            continue
+    deleted = _cleanup_expired_files(
+        target_dir=videos_dir,
+        extensions=extensions,
+        retention_days=retention_days,
+        dry_run=dry_run,
+        label="processed stream",
+        logger=logger,
+        extra_check=_is_verified_stream,
+    )
 
-        if dry_run:
-            if logger:
-                logger.info("[DRY-RUN] Would delete expired processed stream: %s", entry)
-            deleted.append(entry)
-        else:
-            try:
-                entry.unlink()
-                deleted.append(entry)
-                if logger:
-                    logger.info("Deleted expired processed stream (>%.0fd): %s", retention_days, entry.name)
-            except OSError as exc:
-                if logger:
-                    logger.warning("Failed to delete expired stream %s: %s", entry, exc)
+    protected_dirs = [p for p in (resolved_paths.get("log_dir"), active_run_dir) if isinstance(p, Path)]
+
+    if bool(cleanup_cfg.get("cleanup_highlights", True)):
+        out_dir = resolved_paths.get("output_shorts_dir")
+        deleted.extend(
+            _cleanup_expired_files(
+                target_dir=Path(out_dir) if out_dir else None,
+                extensions={".mp4", ".mkv"},
+                retention_days=highlight_days,
+                dry_run=dry_run,
+                label="highlight clip",
+                logger=logger,
+            )
+        )
+
+    if bool(cleanup_cfg.get("cleanup_resolve_imports", True)):
+        resolve_dir = resolved_paths.get("resolve_imports_dir")
+        deleted.extend(
+            _cleanup_expired_dirs(
+                target_dir=Path(resolve_dir) if resolve_dir else None,
+                retention_days=resolve_days,
+                dry_run=dry_run,
+                label="Resolve import folder",
+                logger=logger,
+                excluded_dirs=protected_dirs,
+            )
+        )
+
+    if bool(cleanup_cfg.get("cleanup_workspace", True)):
+        ws_dir = resolved_paths.get("workspace_dir")
+        deleted.extend(
+            _cleanup_expired_dirs(
+                target_dir=Path(ws_dir) if ws_dir else None,
+                retention_days=workspace_days,
+                dry_run=dry_run,
+                label="workspace run folder",
+                logger=logger,
+                excluded_dirs=protected_dirs,
+            )
+        )
 
     return deleted
 
@@ -537,6 +687,7 @@ def run_pipeline(
         config=config,
         dry_run_override=dry_run,
         logger=logger,
+        active_run_dir=run_dir,
     )
 
     logger.info("=== Pipeline Finished Successfully (%d highlights generated) ===", len(clips_for_report))

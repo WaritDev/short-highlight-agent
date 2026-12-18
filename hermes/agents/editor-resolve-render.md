@@ -19,4 +19,4 @@ module: step3_resolve_exporter.py, step4_preview_render.py, main_pipeline.py
    - Master Mic to `-14 LUFS` (`highpass=f=80`, `acompressor`, `equalizer=f=3200`, `loudnorm=I=-14:TP=-1.5:LRA=11`) and preserve Track 3 Game/Discord gunfights & teammate banter balanced around `-20 LUFS` (`game_target_lufs: -20.0`, `game_mix_volume: 0.85`), plus sidechain-ducked BGM and `[SFX_BOOM]`/`[SFX_WHOOSH]` + teaser-transition hits.
    - Encode via `h264_nvenc` (`preset: p5`, `cq: 26`, `max_bitrate: 5M`).
 3. **Morning Delivery & Storage Hygiene (`main_pipeline.py`)**:
-   - Send HTML report (with `[Manual: ...]` / `[Quote: ...]` badges and feedback buttons) + rendered MP4s via Telegram, update `processed_history.json`, and run 7-day retention cleanup.
+   - Send HTML report (with `[Manual: ...]` / `[Quote: ...]` badges and feedback buttons) + rendered MP4s via Telegram, update `processed_history.json`, and run 7-day retention cleanup across both processed raw streams (`Videos`) and generated highlight clips/artifacts (`Output_Shorts`, `Resolve_Imports`, `Workspace`), preserving history/feedback logs and the active run directory.

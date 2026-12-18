@@ -28,7 +28,7 @@ Orchestrate the workflow cleanly across 4 specialized sub-agents:
    - Automatic fallback chain: `GeminiAudioClient` -> `DeepSeekTextClient` -> local `OllamaClient` (`ollama.pass3_model`, `gemma4:12b`) + unload.
 4. **`agents/editor-resolve-render.md`** (`step3_resolve_exporter.py` + `step4_preview_render.py` + `main_pipeline.py`):
    - Dynamic webcam/gameplay layout (`obs_layout.mode: "auto"`), action-aware jump-cuts (`5.5s` / `1.5s`), FCPXML 1.9 + `.srt` + consistent Thai+English `.ass` karaoke (pop-in animation, 2-line wrap, 3s Hook Pill).
-   - `h264_nvenc` render with `[ZOOM_IN]` raised-cosine punch-ins, `-14 LUFS` Mic + `-20 LUFS` Track 3 Game/Discord gunfight/banter balance, ducked BGM + SFX hits, Telegram delivery (with `[Manual: ...]` / `[Quote: ...]` badges), and 7-day cleanup.
+   - `h264_nvenc` render with `[ZOOM_IN]` raised-cosine punch-ins, `-14 LUFS` Mic + `-20 LUFS` Track 3 Game/Discord gunfight/banter balance, ducked BGM + SFX hits, Telegram delivery (with `[Manual: ...]` / `[Quote: ...]` badges), and 7-day cleanup across both raw streams and generated highlight clips/artifacts (`Output_Shorts`, `Resolve_Imports`, `Workspace`).
 
 ## Directory & Input/Output Paths
 - **Raw Stream Input (Windows):** `C:\Users\<USERNAME>\Videos` (mapped in WSL2 as `/mnt/c/Users/<USERNAME>/Videos`; `auto` in `config.yaml`)
