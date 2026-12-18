@@ -20,9 +20,15 @@ short-highlight-agent/
 ├── prompts/
 │   └── gemma4_editor_system.txt     # System prompt for gemma4:12b (strict JSON + Thai slang rules)
 ├── hermes/
-│   └── SKILL.md                     # Hermes Agent skill definition (viral-stream-highlight-editor)
+│   ├── SKILL.md                     # Hermes Agent skill orchestrator (viral-stream-highlight-editor)
+│   └── agents/                      # Modular Hermes sub-agents (ASR, Vision, Audio Pass 3, Resolve/Render)
+│       ├── transcriber-asr.md
+│       ├── curator-vision.md
+│       ├── audio-proofreader.md
+│       └── editor-resolve-render.md
 ├── scripts/
-│   ├── setup_hermes_cron.sh         # Install SKILL.md & register 02:30 AM daily cron job (WSL2/Linux)
+│   ├── setup_hermes_cron.sh         # Install SKILL.md + agents & register 02:30 AM cron job (WSL2/Linux)
+│   ├── setup_hermes_agents.ps1      # Install SKILL.md + modular agents to %USERPROFILE%\hermes-agents (Windows)
 │   ├── setup_windows_scheduler.ps1  # Native Windows 11 Task Scheduler setup for 02:30 AM daily
 │   ├── calc_webcam_crop.py          # Helper to calculate obs_layout.webcam_crop x/y/w/h
 │   └── obs_highlight_marker.lua     # OBS Studio hotkey script for live point/range markers
@@ -57,7 +63,7 @@ pip install -r requirements.txt
 ```
 
 ### Credentials & Configuration
-1. Copy `.env.example` to `.env` and fill in `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`.
+1. Copy `.env.example` to `.env` and fill in `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, plus optional `GEMINI_API_KEY` (for **Gemini 2.5 Flash Audio Pass 3**, which listens directly to clip WAVs for maximum Thai+English accuracy) and `DEEPSEEK_API_KEY` (for Quote Mining / Pass 1 / text fallback).
 2. Review `config.yaml`:
    - `paths.raw_videos_dir: "auto"` automatically locates `C:\Users\<USER>\Videos` (or `/mnt/c/Users/<USER>/Videos` under WSL2). You can also point `workspace_dir`, `resolve_imports_dir`, and `output_shorts_dir` to `D:\Streams\...` if desired.
    - `obs_layout`: adjust `gameplay_crop` and `webcam_crop` using `python scripts/calc_webcam_crop.py --corner bottom-right --cam-w 480 --cam-h 270`.
@@ -87,7 +93,7 @@ python main_pipeline.py --config config.yaml --video "C:\Users\warit\Videos\stre
 ### High-Accuracy 20–30m Dual-ASR + Semantic Quote Mining
 - **Stage 1 VAD-Batched Vocal Isolation (`stage1_vocal_isolation: "auto"`)**: When single-mix audio is detected, active Silero-VAD speech chunks are isolated via `htdemucs` + `-18 dBFS` RMS normalization before `faster-whisper` transcription.
 - **Semantic Quote Mining (`quote_mining.enabled: true`)**: Scans the full stream transcript via `deepseek-flash` to surface funny, witty, or storytelling quotes (`source="quote_miner"`) even when there is no loud dB spike.
-- **Step 2b Dual-ASR Fusion**: Selected clips are re-transcribed sequentially with `Vinxscribe/biodatlab-whisper-th-large-v3-faster` (Thai slang) and `large-v3` (English gaming callouts) at `beam_size=8`, then fused and proofread in Pass 3a/3b.
+- **Step 2b Dual-ASR + Audio-Native Pass 3**: Selected clips are re-transcribed sequentially with `Vinxscribe/biodatlab-whisper-th-large-v3-faster` (Thai slang) and continuous multilingual `large-v3` (English gaming callouts) at `beam_size=8`, then verified by **Gemini 2.5 Flash Audio** (`GEMINI_API_KEY`) listening directly to the clip WAV (with automatic `DeepSeek` -> local `Ollama gemma4:12b` fallback).
 
 ### Manual Highlight Markers & OBS Hotkey Script
 Marker files are auto-discovered from `--markers <path>`, `<video>.txt`, `<video>_markers.txt`, or `<video_dir>/obs_markers.txt`, and are always force-included (`force_include=True`):
@@ -102,13 +108,20 @@ Marker files are auto-discovered from `--markers <path>`, `<video>.txt`, `<video
 
 ---
 
-## 3. Hermes Agent Skill & 02:30 AM Daily Cron Job
+## 3. Hermes Agent Skill, Modular Sub-Agents & 02:30 AM Cron
 
-### Install `SKILL.md` into Hermes Agent
-```bash
-mkdir -p ~/hermes-agents/agent-video-editor
-cp hermes/SKILL.md ~/hermes-agents/agent-video-editor/SKILL.md
+### Install `SKILL.md` & `hermes/agents/` into Hermes Agent
+```powershell
+# Windows PowerShell:
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_hermes_agents.ps1
 ```
+```bash
+# WSL2 / Linux:
+mkdir -p ~/hermes-agents/agent-video-editor/agents
+cp hermes/SKILL.md ~/hermes-agents/agent-video-editor/SKILL.md
+cp hermes/agents/*.md ~/hermes-agents/agent-video-editor/agents/
+```
+Modular sub-agent specs live under `hermes/agents/` (`transcriber-asr.md`, `curator-vision.md`, `audio-proofreader.md`, `editor-resolve-render.md`) so Hermes coordinates each stage sequentially within 16GB VRAM.
 
 ### Setup Daily 02:30 AM Cron Job (`30 2 * * *`)
 **Option A: Via Hermes Agent CLI**

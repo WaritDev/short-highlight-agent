@@ -7,9 +7,10 @@ HERMES_SKILL_DIR="${HOME}/hermes-agents/agent-video-editor"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
 LOG_FILE="${PROJECT_DIR}/logs/cron_0230.log"
 
-mkdir -p "${HERMES_SKILL_DIR}" "${PROJECT_DIR}/logs"
+mkdir -p "${HERMES_SKILL_DIR}/agents" "${PROJECT_DIR}/logs"
 cp "${PROJECT_DIR}/hermes/SKILL.md" "${HERMES_SKILL_DIR}/SKILL.md"
-echo "Installed SKILL.md -> ${HERMES_SKILL_DIR}/SKILL.md"
+cp "${PROJECT_DIR}/hermes/agents/"*.md "${HERMES_SKILL_DIR}/agents/"
+echo "Installed SKILL.md + agents -> ${HERMES_SKILL_DIR}/"
 
 CRON_CMD="cd ${PROJECT_DIR} && OLLAMA_CONTEXT_LENGTH=32768 ${PYTHON_BIN} ${PROJECT_DIR}/main_pipeline.py --config ${PROJECT_DIR}/config.yaml >> ${LOG_FILE} 2>&1"
 CRON_EXPR="30 2 * * *"

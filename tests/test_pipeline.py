@@ -2133,6 +2133,340 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
         self.assertTrue(any(r"{\c&H0038D4FF&}สแปม" in ln for ln in karaoke_lines))
         self.assertTrue(any(r"\fscx86\fscy86\t(0,85,\fscx106\fscy106)" in ln for ln in karaoke_lines))
 
+    def test_extract_clip_wav_bytes_and_continuous_secondary_dual_asr(self) -> None:
+        import io
+        import wave
+        import numpy as np  # type: ignore
+        from scipy.io import wavfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            wav_p = tmp / "mic_clean.wav"
+            sr = 16000
+            t = np.linspace(0.0, 4.0, sr * 4, endpoint=False)
+            sig = (0.02 * np.sin(2.0 * np.pi * 440.0 * t) * 32767.0).astype(np.int16)
+            wavfile.write(str(wav_p), sr, sig)
+
+            wav_bytes = step1_audio_transcribe.extract_clip_wav_bytes(wav_p, 1.0, 2.5, sample_rate=16000)
+            self.assertTrue(len(wav_bytes) > 100)
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                self.assertEqual(wf.getnchannels(), 1)
+                self.assertEqual(wf.getsampwidth(), 2)
+                self.assertEqual(wf.getframerate(), 16000)
+                self.assertEqual(wf.getnframes(), 24000)
+
+            self.assertEqual(step1_audio_transcribe.extract_clip_wav_bytes(tmp / "missing.wav", 0.0, 1.0), b"")
+            self.assertEqual(step1_audio_transcribe.extract_clip_wav_bytes(wav_p, 2.0, 1.0), b"")
+
+            # Continuous multilingual secondary Dual-ASR vs chunked fallback
+            recorded_calls: list[dict] = []
+
+            class FakeWhisperModel:
+                def __init__(self, model_arg, device="cuda", compute_type="float16"):
+                    self.model_arg = model_arg
+
+                def transcribe(self, audio, **kwargs):
+                    recorded_calls.append({"model": self.model_arg, "samples": len(audio), "kwargs": kwargs})
+                    if "biodatlab" in self.model_arg:
+                        w = types.SimpleNamespace(start=0.1, end=0.9, word=" วาริจร", probability=0.55)
+                        s = types.SimpleNamespace(start=0.1, end=0.9, text="วาริจร", words=[w])
+                        return iter([s]), types.SimpleNamespace(language="th")
+                    w = types.SimpleNamespace(start=0.1, end=0.9, word=" Valorant", probability=0.93)
+                    s = types.SimpleNamespace(start=0.1, end=0.9, text="Valorant", words=[w])
+                    return iter([s]), types.SimpleNamespace(language="en")
+
+            fake_fw = types.SimpleNamespace(WhisperModel=FakeWhisperModel)
+            fake_vad = types.SimpleNamespace(
+                VadOptions=lambda **kw: kw,
+                get_speech_timestamps=lambda audio, opts, sampling_rate=16000: [{"start": 1600, "end": 19200}],
+            )
+            clips = [{"clip_id": "clip_01", "start_time": 0.5, "end_time": 3.5, "category": "intense_clutch"}]
+
+            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw, "faster_whisper.vad": fake_vad}):
+                with mock.patch("step1_audio_transcribe.release_cuda_memory") as rel_mock:
+                    segs_cont = step1_audio_transcribe.retranscribe_clip_windows(
+                        wav_path=wav_p,
+                        clips=clips,
+                        whisper_cfg={
+                            "precision_model_size": "Vinxscribe/biodatlab-whisper-th-large-v3-faster",
+                            "precision_secondary_model_size": "large-v3",
+                            "precision_secondary_continuous": True,
+                            "precision_secondary_multilingual": True,
+                            "precision_use_hotwords": True,
+                            "vocal_isolation": "off",
+                        },
+                        context_terms=["Valorant", "Spray Master"],
+                    )
+            self.assertEqual(len(segs_cont), 1)
+            self.assertEqual(segs_cont[0]["secondary_text"], "Valorant")
+            self.assertAlmostEqual(segs_cont[0]["secondary_avg_prob"], 0.93)
+            self.assertEqual(rel_mock.call_count, 2)
+            sec_call = [c for c in recorded_calls if c["model"] == "large-v3"][0]
+            self.assertIsNone(sec_call["kwargs"]["language"])
+            self.assertTrue(sec_call["kwargs"]["multilingual"])
+            self.assertTrue(sec_call["kwargs"]["condition_on_previous_text"])
+            self.assertTrue(sec_call["kwargs"]["vad_filter"])
+            self.assertIn("Valorant", sec_call["kwargs"]["hotwords"])
+            self.assertEqual(sec_call["samples"], 48000)
+
+            # Non-continuous fallback keeps chunked lang='th'
+            recorded_calls.clear()
+            with mock.patch.dict(sys.modules, {"faster_whisper": fake_fw, "faster_whisper.vad": fake_vad}):
+                with mock.patch("step1_audio_transcribe.release_cuda_memory"):
+                    step1_audio_transcribe.retranscribe_clip_windows(
+                        wav_path=wav_p,
+                        clips=clips,
+                        whisper_cfg={
+                            "precision_model_size": "Vinxscribe/biodatlab-whisper-th-large-v3-faster",
+                            "precision_secondary_model_size": "large-v3",
+                            "precision_secondary_continuous": False,
+                            "precision_secondary_multilingual": False,
+                            "vocal_isolation": "off",
+                        },
+                    )
+            sec_chunked = [c for c in recorded_calls if c["model"] == "large-v3"][0]
+            self.assertEqual(sec_chunked["kwargs"]["language"], "th")
+            self.assertFalse(sec_chunked["kwargs"]["multilingual"])
+            self.assertFalse(sec_chunked["kwargs"]["condition_on_previous_text"])
+            self.assertEqual(sec_chunked["samples"], 17600)
+
+    def test_gemini_audio_client_pass3_and_fallback_chain(self) -> None:
+        import numpy as np  # type: ignore
+        from scipy.io import wavfile
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1. GeminiAudioClient x-goog-api-key header, thinkingConfig, thought filtering & transient retry
+            gm_calls: list[dict] = []
+
+            class FakeReqExc(Exception):
+                pass
+
+            def fake_gm_post(url, json=None, headers=None, timeout=None):
+                gm_calls.append({"url": url, "json": json, "headers": headers})
+                # Fail first attempt on gemini-2.5-flash with 503 -> retry succeeds;
+                # Fail all attempts on gemini-2.5-pro-bad with 400 -> triggers fallback_model
+                if "gemini-2.5-pro-bad" in url:
+                    err = FakeReqExc("400 bad request with gm-key leaked")
+                    err.response = types.SimpleNamespace(status_code=400)
+                    raise err
+                if len(gm_calls) == 4:
+                    return types.SimpleNamespace(
+                        status_code=503,
+                        raise_for_status=mock.Mock(side_effect=RuntimeError("503 transient")),
+                    )
+                return types.SimpleNamespace(
+                    status_code=200,
+                    raise_for_status=mock.Mock(),
+                    json=lambda: {
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {"thought": True, "text": "internal thought should be skipped"},
+                                        {"text": '{"repairs": [{"id": 0, "text": "ซีนคมๆ Valorant ACE"}]}'},
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                )
+
+            fake_req_mod = types.SimpleNamespace(post=fake_gm_post, RequestException=FakeReqExc)
+            with mock.patch.dict(sys.modules, {"requests": fake_req_mod}):
+                with mock.patch("time.sleep") as sleep_mock:
+                    gm = step2_llm_curator.GeminiAudioClient(
+                        api_key="gm-key",
+                        model="gemini-2.5-pro-bad",
+                        fallback_model="gemini-3-flash-preview",
+                    )
+                    out = gm.chat_json(
+                        "sys prompt",
+                        [
+                            {"type": "text", "text": "listen"},
+                            {"type": "audio_wav", "audio_b64": "QUJD"},
+                            {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,REVGRw=="}},
+                        ],
+                    )
+                    self.assertEqual(out["repairs"][0]["text"], "ซีนคมๆ Valorant ACE")
+                    self.assertIsNone(gm.unload_model())
+                    # 1 attempt on non-transient 400 primary + 2 attempts on transient 503 fallback (no sleep on 400, sleep on 503)
+                    self.assertEqual(len(gm_calls), 2)
+                    self.assertNotIn("key=", gm_calls[0]["url"])
+                    self.assertEqual(gm_calls[0]["headers"]["x-goog-api-key"], "gm-key")
+                    self.assertEqual(gm_calls[0]["json"]["generationConfig"]["thinkingConfig"], {"thinkingBudget": 0})
+                    self.assertIn("gemini-3-flash-preview:generateContent", gm_calls[1]["url"])
+                    self.assertNotIn("key=", gm_calls[1]["url"])
+                    self.assertNotIn("thinkingConfig", gm_calls[1]["json"]["generationConfig"])
+                    parts = gm_calls[1]["json"]["contents"][0]["parts"]
+                    self.assertEqual(parts[1]["inlineData"]["mimeType"], "audio/wav")
+                    self.assertEqual(parts[2]["inlineData"]["mimeType"], "image/jpeg")
+                    self.assertEqual(gm_calls[1]["json"]["generationConfig"]["responseMimeType"], "application/json")
+
+                    # Verify transient 503 retry + thought filtering on gemini-2.5-flash
+                    gm_calls.clear()
+                    gm_retry = step2_llm_curator.GeminiAudioClient(api_key="gm-key", model="gemini-2.5-flash")
+                    # Force 1st call to return 503 by pre-seeding len(gm_calls)==3
+                    gm_calls.extend([{}, {}, {}])
+                    out_retry = gm_retry.chat_json("sys", "hi")
+                    self.assertEqual(out_retry["repairs"][0]["text"], "ซีนคมๆ Valorant ACE")
+                    self.assertEqual(len(gm_calls), 5)
+                    sleep_mock.assert_called()
+
+                    # Verify 401 raises PermissionError (key scrubbed) and skips fallback_model
+                    def fake_401(url, **kw):
+                        err = FakeReqExc("Unauthorized gm-key")
+                        err.response = types.SimpleNamespace(status_code=401)
+                        raise err
+
+                    fake_req_mod.post = fake_401
+                    gm_401 = step2_llm_curator.GeminiAudioClient(
+                        api_key="gm-key",
+                        model="gemini-2.5-flash",
+                        fallback_model="gemini-3-flash-preview",
+                    )
+                    with self.assertRaises(PermissionError) as ctx_err:
+                        gm_401.chat_json("sys", "hi")
+                    self.assertNotIn("gm-key", str(ctx_err.exception))
+                    self.assertIn("[REDACTED]", str(ctx_err.exception))
+
+            # 2. Priority 1: Gemini Audio rescues low-prob Whisper lines without NOISE_GUARD blocking
+            wav_p = tmp / "mic_clean.wav"
+            sr = 16000
+            sig = (0.03 * np.sin(2.0 * np.pi * 400.0 * np.linspace(0, 6.0, sr * 6, endpoint=False)) * 32767.0).astype(
+                np.int16
+            )
+            wavfile.write(str(wav_p), sr, sig)
+
+            cfg = _make_test_config(tmp)
+            cfg["gemini"] = {"enabled": True, "use_for_pass3_audio": True, "model": "gemini-2.5-flash", "api_key": "gm-live"}
+            cfg["deepseek"] = {"enabled": True, "use_for_pass3": True, "api_key": "ds-live"}
+            cfg["ollama"]["pass3_model"] = "gemma4:12b-custom"
+
+            t_segs = [
+                {
+                    "start": 1.0,
+                    "end": 3.0,
+                    "text": "วาริจร",
+                    "avg_prob": 0.08,
+                    "min_prob": 0.05,
+                    "low_confidence": True,
+                    "words": [{"start": 1.0, "end": 3.0, "word": "วาริจร", "probability": 0.08}],
+                }
+            ]
+            base_clip = {
+                "clip_id": "clip_01",
+                "start_time": 1.0,
+                "end_time": 3.5,
+                "hook_options": ["ซีนคมๆ!"],
+                "corrected_segments": [{"start": 1.0, "end": 3.0, "text": "วาริจร"}],
+            }
+
+            gm_seen_parts: list = []
+
+            def fake_gm_pass3(self_client, system_prompt, user_content, temperature=None):
+                gm_seen_parts.append(user_content)
+                if len(gm_seen_parts) == 1:
+                    return {
+                        "repairs": [{"id": 0, "text": "Valorant ซีนคมๆ"}],
+                        "hook_options": ["Valorant ซีนคมๆ 🎯"],
+                    }
+                return {
+                    "verified_lines": [{"id": 0, "text": "Valorant ซีนคมๆ"}],
+                    "hook_options": ["Valorant ซีนคมๆ 🎯"],
+                }
+
+            with mock.patch.object(step2_llm_curator.GeminiAudioClient, "chat_json", new=fake_gm_pass3):
+                with mock.patch("step2_llm_curator.release_cuda_memory") as rel_mock:
+                    res_gm = step2_llm_curator.verify_and_proofread_subtitles(
+                        cfg, [dict(base_clip)], t_segs, mic_wav_path=wav_p
+                    )
+
+            self.assertEqual(res_gm[0]["subtitle_verification"]["provider"], "gemini_audio")
+            self.assertTrue(res_gm[0]["subtitle_verification"]["audio_grounded"])
+            self.assertEqual(res_gm[0]["corrected_segments"][0]["text"], "Valorant ซีนคมๆ")
+            self.assertTrue(any(p.get("type") == "audio_wav" for p in gm_seen_parts[0]))
+            rel_mock.assert_not_called()
+
+            # 3. Fallback: Gemini fails -> DeepSeek runs text-only & re-engages NOISE_GUARD
+            ds_resps = [
+                {"repairs": [{"id": 0, "text": "ประโยคมั่วจากความเงียบ"}], "hook_options": ["ช็อตตึง"]},
+                {"verified_lines": [{"id": 0, "text": "ประโยคมั่วจากความเงียบ"}], "hook_options": ["ช็อตตึง"]},
+            ]
+            with mock.patch.object(step2_llm_curator.GeminiAudioClient, "chat_json", side_effect=RuntimeError("Gemini 503")):
+                with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", side_effect=ds_resps):
+                    with mock.patch("step2_llm_curator.release_cuda_memory") as rel_mock:
+                        res_ds = step2_llm_curator.verify_and_proofread_subtitles(
+                            cfg, [dict(base_clip)], t_segs, mic_wav_path=wav_p
+                        )
+            self.assertEqual(res_ds[0]["subtitle_verification"]["provider"], "deepseek")
+            self.assertFalse(res_ds[0]["subtitle_verification"]["audio_grounded"])
+            self.assertEqual(res_ds[0]["corrected_segments"][0]["text"], "วาริจร")
+            rel_mock.assert_not_called()
+
+            # 4. Full fallback: Gemini + DeepSeek fail -> Ollama honors pass3_model & unloads VRAM
+            ol_models_seen: list[str] = []
+
+            def fake_ol_chat(self_client, system_prompt, user_content, temperature=None):
+                ol_models_seen.append(self_client.model)
+                if len(ol_models_seen) == 1:
+                    return {"repairs": [{"id": 0, "text": "วาริจร"}], "hook_options": ["ช็อตตึง"]}
+                return {"verified_lines": [{"id": 0, "text": "วาริจร"}], "hook_options": ["ช็อตตึง"]}
+
+            with mock.patch.object(step2_llm_curator.GeminiAudioClient, "chat_json", side_effect=RuntimeError("Gemini down")):
+                with mock.patch.object(step2_llm_curator.DeepSeekTextClient, "chat_json", side_effect=RuntimeError("DeepSeek down")):
+                    with mock.patch.object(step2_llm_curator.OllamaClient, "chat_json", new=fake_ol_chat):
+                        with mock.patch.object(step2_llm_curator.OllamaClient, "unload_model") as unload_mock:
+                            with mock.patch("step2_llm_curator.release_cuda_memory") as rel_mock:
+                                res_ol = step2_llm_curator.verify_and_proofread_subtitles(
+                                    cfg, [dict(base_clip)], t_segs, mic_wav_path=wav_p
+                                )
+            self.assertEqual(res_ol[0]["subtitle_verification"]["provider"], "ollama")
+            self.assertEqual(ol_models_seen, ["gemma4:12b-custom", "gemma4:12b-custom"])
+            unload_mock.assert_called_once()
+            rel_mock.assert_called_once()
+
+            # 4b. Per-clip fresh fallback list: transient 503 on clip_01 does not exhaust Gemini for clip_02
+            clip_02 = {**base_clip, "clip_id": "clip_02"}
+            gm_clip_calls = {"count": 0}
+
+            def fake_gm_flaky(self_client, system_prompt, user_content, temperature=None):
+                gm_clip_calls["count"] += 1
+                if gm_clip_calls["count"] == 1:
+                    raise RuntimeError("transient 503 on clip_01")
+                return {
+                    "repairs": [{"id": 0, "text": "Valorant clip 2"}],
+                    "verified_lines": [{"id": 0, "text": "Valorant clip 2"}],
+                    "hook_options": ["ช็อตสอง"],
+                }
+
+            with mock.patch.object(step2_llm_curator.GeminiAudioClient, "chat_json", new=fake_gm_flaky):
+                with mock.patch.object(
+                    step2_llm_curator.DeepSeekTextClient,
+                    "chat_json",
+                    side_effect=[
+                        {"repairs": [{"id": 0, "text": "วาริจร"}], "hook_options": ["ช็อตหนึ่ง"]},
+                        {"verified_lines": [{"id": 0, "text": "วาริจร"}], "hook_options": ["ช็อตหนึ่ง"]},
+                    ],
+                ):
+                    res_multi = step2_llm_curator.verify_and_proofread_subtitles(
+                        cfg, [dict(base_clip), clip_02], t_segs, mic_wav_path=wav_p
+                    )
+            self.assertEqual(res_multi[0]["subtitle_verification"]["provider"], "deepseek")
+            self.assertEqual(res_multi[1]["subtitle_verification"]["provider"], "gemini_audio")
+            self.assertEqual(res_multi[1]["corrected_segments"][0]["text"], "Valorant clip 2")
+
+            # 5. Config & Hermes modular sub-agent files check
+            live_cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+            self.assertEqual(live_cfg["gemini"]["model"], "gemini-2.5-flash")
+            self.assertEqual(live_cfg["gemini"]["fallback_model"], "gemini-3-flash-preview")
+            self.assertTrue(live_cfg["gemini"]["use_for_pass3_audio"])
+            self.assertTrue(live_cfg["whisper"]["precision_secondary_continuous"])
+            self.assertTrue(live_cfg["whisper"]["precision_secondary_multilingual"])
+            self.assertEqual(live_cfg["ollama"]["pass3_model"], "gemma4:12b")
+            for agent_md in ("transcriber-asr.md", "curator-vision.md", "audio-proofreader.md", "editor-resolve-render.md"):
+                self.assertTrue((PROJECT_ROOT / "hermes" / "agents" / agent_md).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

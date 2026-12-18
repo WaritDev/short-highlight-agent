@@ -1,63 +1,50 @@
 ---
 name: viral-stream-highlight-editor
-description: Automated 24/7 local AI pipeline that ingests raw stream recordings from Windows Videos folder, detects high-retention viral moments using audio spikes and multimodal visual verification, generates DaVinci Resolve timelines (.fcpxml/.edl) + 9:16 vertical preview renders, and delivers morning reports via Telegram.
+description: Automated 24/7 local AI pipeline that ingests raw OBS stream recordings from Windows Videos folder, detects viral highlights via Dual-ASR + Semantic Quote Mining + multimodal visual verification, verifies Thai+English subtitles with Audio-Native Gemini 2.5 Flash, exports DaVinci Resolve timelines (.fcpxml) + 9:16 NVENC previews, and delivers morning reports via Telegram.
 ---
 
-# Viral Stream Highlight Editor (Local RTX 5060 Ti + DaVinci Resolve Pipeline)
+# Viral Stream Highlight Editor (Modular Hermes Agent Orchestrator)
 
 ## Hardware & Memory Safety Rules (CRITICAL)
 - **Target Hardware:** Windows 11 PC, NVIDIA RTX 5060 Ti (16GB VRAM), 32GB DDR5 RAM.
-- **Sequential Execution Only:** NEVER run `faster-whisper` and Ollama (`gemma4:12b`) simultaneously.
-  1. Run audio/speech extraction (`faster-whisper`) first and explicitly release CUDA VRAM (`del model; gc.collect(); torch.cuda.empty_cache()`).
-  2. Only after Whisper finishes, call Ollama (`http://127.0.0.1:11434/v1`, model: `gemma4:12b`, context: `32768`) for shot selection and Thai gaming slang correction, then unload Ollama (`keep_alive=0`).
-  3. Run `FFmpeg` (`h264_nvenc`) and DaVinci Resolve timeline generation last.
+- **Sequential Execution Only:** NEVER run `demucs`, `faster-whisper`, and Ollama (`gemma4:12b`) simultaneously.
+  1. Run audio isolation / `faster-whisper` first and explicitly release CUDA VRAM (`del model; gc.collect(); torch.cuda.empty_cache()`).
+  2. Only after Whisper finishes, call Ollama (`http://127.0.0.1:11434/v1`, `gemma4:12b`, context `32768`) for Pass 2 vision (and Pass 1/3 if offline), then unload Ollama (`keep_alive=0`).
+  3. Only after Ollama unloads, run Step 2b Dual-ASR (`biodatlab` -> unload -> `large-v3` -> unload) before Audio-Native Pass 3 (`gemini-2.5-flash` uses 0 local VRAM; DeepSeek/Ollama fallback runs sequentially).
+  4. Run `FFmpeg` (`h264_nvenc`) and DaVinci Resolve timeline export last.
+
+## Modular Sub-Agents (`hermes/agents/`)
+Orchestrate the workflow cleanly across 4 specialized sub-agents:
+1. **`agents/transcriber-asr.md`** (`step1_audio_transcribe.py`):
+   - Track 2 Mic + Track 3 Game/Discord extraction & dual-spike detection.
+   - Stage 1 VAD-batched `htdemucs` + full `large-v3` (non-turbo) transcription -> CUDA unload.
+   - Step 2b Dual-ASR (`Vinxscribe/biodatlab-whisper-th-large-v3-faster` + continuous multilingual `large-v3` with gaming hotwords) + `extract_clip_wav_bytes` -> CUDA unload.
+2. **`agents/curator-vision.md`** (`step2_llm_curator.py`):
+   - Semantic Quote Miner (`mine_quote_candidates`) across full stream via `deepseek-chat` (skipped in `--markers-only`).
+   - Pass 1 pacing & hook selection (`DeepSeekTextClient` / `OllamaClient` fallback) + `force_include=True` manual marker retention.
+   - Pass 2 `OllamaClient` (`gemma4:12b`) 3x3 9-frame contact-sheet vision verification -> `keep_alive=0` unload.
+3. **`agents/audio-proofreader.md`** (`step2_llm_curator.py` Pass 3):
+   - Audio-Native `GeminiAudioClient` (`gemini-2.5-flash` using `GEMINI_API_KEY`) listening directly to sliced clip WAV + keyframes + Dual-ASR anchors for 85–95% mixed Thai+English accuracy.
+   - Automatic fallback chain: `GeminiAudioClient` -> `DeepSeekTextClient` -> local `OllamaClient` (`ollama.pass3_model`, `gemma4:12b`) + unload.
+4. **`agents/editor-resolve-render.md`** (`step3_resolve_exporter.py` + `step4_preview_render.py` + `main_pipeline.py`):
+   - Dynamic webcam/gameplay layout (`obs_layout.mode: "auto"`), action-aware jump-cuts (`5.5s` / `1.5s`), FCPXML 1.9 + `.srt` + consistent Thai+English `.ass` karaoke (pop-in animation, 2-line wrap, 3s Hook Pill).
+   - `h264_nvenc` render with `[ZOOM_IN]` raised-cosine punch-ins, `-14 LUFS` Mic + `-20 LUFS` Track 3 Game/Discord gunfight/banter balance, ducked BGM + SFX hits, Telegram delivery (with `[Manual: ...]` / `[Quote: ...]` badges), and 7-day cleanup.
 
 ## Directory & Input/Output Paths
 - **Raw Stream Input (Windows):** `C:\Users\<USERNAME>\Videos` (mapped in WSL2 as `/mnt/c/Users/<USERNAME>/Videos`; `auto` in `config.yaml`)
-- **Workspace & Temp:** `./streams_data/Workspace/` (or custom path in `config.yaml`, e.g. `D:\Streams\Workspace\`)
-- **DaVinci Resolve Project Imports:** `./streams_data/Resolve_Imports/` (or `D:\Streams\Resolve_Imports\`)
-- **Final 9:16 Previews & Subtitles:** `./streams_data/Output_Shorts/` (or `D:\Streams\Output_Shorts\`)
+- **Workspace & Temp:** `./streams_data/Workspace/`
+- **DaVinci Resolve Project Imports:** `./streams_data/Resolve_Imports/`
+- **Final 9:16 Previews & Subtitles:** `./streams_data/Output_Shorts/`
 
 ## Execution Command (Recommended Orchestrator)
-Run the sequential orchestrator inside the project directory:
-
 ```bash
 python main_pipeline.py --config config.yaml
 ```
 
 Useful flags:
 - `--video <path>`: process a specific recording manually
+- `--markers <path>`: supply a manual marker `.txt` file (`HH:MM:SS` or `HH:MM:SS-HH:MM:SS`)
+- `--markers-only`: skip full-stream 2h Stage 1 Whisper & Quote Miner; process only manual marker windows
 - `--skip-lock-check`: bypass the 30s OBS file-lock stability check
 - `--skip-render`: export `.fcpxml`/`.srt`/`.ass` only without `.mp4` rendering
 - `--dry-run`: simulate without sending Telegram messages or deleting old videos
-
-## Execution Pipeline (Step-by-Step)
-
-### Step 1: Ingestion & Multi-Track Audio Extraction (`step1_audio_transcribe.py`)
-1. Scan `Videos` folder for the newest `.mkv` or `.mp4` file created within the last 18 hours (wait 30s to confirm file size & mtime are stable so active OBS recordings are skipped).
-2. Inspect audio tracks using `ffprobe`:
-   - Multi-track: extract **Track 2** (`0:a:1`, Isolated Microphone) as `mic_clean.wav` (16kHz mono) for speech/spike analysis, and keep **Track 1** or **Track 3** (Game Audio) for final mixing.
-   - Single-track: extract Track 1 (`0:a:0`) as `mic_clean.wav`.
-
-### Step 2: Candidate Detection & Word-Level Transcription (`step1_audio_transcribe.py`)
-1. Run `numpy`/`scipy` audio analysis on `mic_clean.wav` to detect dB spikes (laughter, shouting, intense callouts) and cross-reference with optional OBS hotkey markers (`.txt`) or chat velocity logs (`.jsonl`).
-2. Run `faster-whisper` (`large-v3-turbo`, `compute_type="float16"`, `word_timestamps=True`, `language="th"`).
-3. **Unload Whisper from VRAM immediately** before proceeding to Step 3.
-4. Filter and merge speech segments around peak windows into **8 to 12 candidate clips** (25–75s).
-
-### Step 3: Multimodal Two-Pass Shot Selection (`step2_llm_curator.py`)
-1. **Pass 1 (Text & Pacing):** Send candidate transcripts + dB peak scores to `gemma4:12b` using `prompts/gemma4_editor_system.txt` to pick the **top 3 to 5 viral candidates**, tighten `start_time`/`end_time`, fix Thai gaming slang typos, identify a `1.5–2.0s` `teaser_segment`, and draft 3 hook titles per clip.
-2. **Pass 2 (Visual Verification):** Extract **4 keyframes** via `FFmpeg` (at 0%, 35%, 70%, 95%) per clip and send them to `gemma4:12b` (vision input) to verify visual action/reactions and assign a final `viral_score` (1–10). Discard any clip scoring below 7 unless fewer than 3 clips remain.
-3. Unload `gemma4:12b` (`keep_alive=0`) before FFmpeg rendering.
-
-### Step 4: DaVinci Resolve Integration & Preview Rendering (`step3_resolve_exporter.py` & `step4_preview_render.py`)
-For every approved highlight clip, generate BOTH:
-1. **DaVinci Resolve Editable Package (`Resolve_Imports/<date>_<clip_id>/`):**
-   - **FCPXML 1.9 (`.fcpxml`)** for **1080x1920 (9:16), 60fps** linked to the original raw Windows video file, pre-sliced with teaser cold open + jump-cuts (removing silences > 0.35s), dual-layer crop tracks (`V1` Gameplay, `V2` Webcam), and markers (`[HOOK]`, `[ZOOM_IN]`, `[SFX_HIT]`).
-   - Synchronized **`.srt`** and styled karaoke/word-pop **`.ass`** files.
-2. **Ready-to-Watch 9:16 Preview MP4 (`Output_Shorts/`):**
-   - Render with `FFmpeg` + `h264_nvenc` (`-cq 23 -preset p5`), applying mic mastering (`highpass=f=80`, `acompressor`, `loudnorm=I=-14:TP=-1.5:LRA=11`) and burned-in top hook banner + safe-zone `.ass` word-highlighted subtitles.
-
-### Step 5: Morning Delivery & Cleanup (`main_pipeline.py`)
-1. Send a structured morning summary + rendered 9:16 `.mp4` preview clips + `.fcpxml` import path via **Telegram**.
-2. Enforce 7-day storage hygiene: delete raw `.mkv`/`.mp4` files in `Videos` older than **7 days** ONLY if verified as completed in `processed_history.json`.

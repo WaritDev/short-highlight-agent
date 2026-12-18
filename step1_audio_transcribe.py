@@ -4,6 +4,7 @@ dB spike detection, and faster-whisper word-level transcription with strict VRAM
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -11,6 +12,7 @@ import re
 import sys
 import time
 import unicodedata
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -1278,6 +1280,63 @@ def _normalize_speech_rms(
     return scaled.astype(np.float32)
 
 
+def extract_clip_wav_bytes(
+    wav_path: Path,
+    start_time: float,
+    end_time: float,
+    sample_rate: int = 16000,
+) -> bytes:
+    """Slice [start_time, end_time] from wav_path, normalize speech loudness, and encode as mono 16-bit PCM WAV bytes."""
+    path = Path(wav_path)
+    if not path.exists():
+        return b""
+    c_start = max(0.0, float(start_time))
+    c_end = float(end_time)
+    if c_end <= c_start:
+        return b""
+
+    sr, wav_audio = _read_wav_mono_float32(path)
+    if sr <= 0 or getattr(wav_audio, "size", 0) == 0:
+        return b""
+
+    i0 = max(0, int(c_start * sr))
+    i1 = min(int(wav_audio.size), int(c_end * sr))
+    if i1 <= i0:
+        return b""
+
+    import numpy as np  # type: ignore
+
+    clip_audio = np.asarray(wav_audio[i0:i1], dtype=np.float32)
+    out_sr = int(sample_rate) if int(sample_rate) > 0 else sr
+    if sr != out_sr:
+        try:
+            from math import gcd
+            import scipy.signal as sps  # type: ignore
+
+            g = gcd(sr, out_sr)
+            clip_audio = sps.resample_poly(clip_audio, out_sr // g, sr // g).astype(np.float32)
+        except Exception:
+            n_out = max(1, int(round(clip_audio.size * (out_sr / float(sr)))))
+            x_old = np.linspace(0.0, 1.0, num=clip_audio.size, endpoint=False)
+            x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+            clip_audio = np.interp(x_new, x_old, clip_audio).astype(np.float32)
+
+    norm_audio = _normalize_speech_rms(
+        clip_audio,
+        sample_rate=out_sr,
+        target_rms_db=-18.0,
+        peak_ceiling=0.95,
+    )
+    pcm16 = (np.clip(norm_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(out_sr)
+        wf.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
 def isolate_vocals_demucs(
     wav_audio: Any,
     sample_rate: int,
@@ -1455,12 +1514,17 @@ def _transcribe_cached_clip_chunks(
     filter_outros: bool,
     repetition_penalty: float,
     no_repeat_ngram_size: int,
+    multilingual: bool = False,
+    condition_on_previous_text: bool = False,
+    use_auto_language: bool = False,
+    vad_filter_override: bool | None = None,
 ) -> list[dict[str, Any]]:
     """Run Whisper over pre-sliced clip VAD chunks (shared helper for primary & secondary Dual-ASR)."""
     out_segments: list[dict[str, Any]] = []
     for idx, (c_start, slice_audio, speech_chunks, use_vad_filter) in enumerate(cached_clips):
         clip_raw: list[dict[str, Any]] = []
         clip_prompt = clip_prompts.get(idx, "")
+        eff_vad_filter = use_vad_filter if vad_filter_override is None else bool(vad_filter_override)
         for s_idx, e_idx in speech_chunks:
             sub_audio = slice_audio[s_idx:e_idx]
             sub_dur = len(sub_audio) / float(sample_rate)
@@ -1477,28 +1541,31 @@ def _transcribe_cached_clip_chunks(
                     pass
 
             chunk_offset = c_start + (s_idx / float(sample_rate))
-            chosen_lang = (
-                _choose_chunk_language(model, sub_audio, sub_dur, default_language=language)
-                if bilingual_gate
-                else language
-            )
+            chosen_lang: str | None
+            if use_auto_language:
+                chosen_lang = None
+            elif bilingual_gate:
+                chosen_lang = _choose_chunk_language(model, sub_audio, sub_dur, default_language=language)
+            else:
+                chosen_lang = language
             kwargs: dict[str, Any] = {
                 "language": chosen_lang,
                 "task": "transcribe",
                 "word_timestamps": True,
-                "vad_filter": use_vad_filter,
+                "vad_filter": eff_vad_filter,
                 "beam_size": beam_size,
-                "multilingual": False,
-                "condition_on_previous_text": False,
+                "multilingual": bool(multilingual),
+                "condition_on_previous_text": bool(condition_on_previous_text),
                 "repetition_penalty": repetition_penalty,
                 "no_repeat_ngram_size": no_repeat_ngram_size,
             }
             if hotwords:
                 kwargs["hotwords"] = hotwords
-            if clip_prompt and chosen_lang == "th":
+            if clip_prompt and (chosen_lang == "th" or use_auto_language):
                 kwargs["initial_prompt"] = clip_prompt
 
-            segs_iter, _ = model.transcribe(sub_audio, **kwargs)
+            segs_iter, info = model.transcribe(sub_audio, **kwargs)
+            seg_lang = str(chosen_lang or getattr(info, "language", None) or language)
             for seg in segs_iter:
                 seg_text = str(seg.text).strip()
                 seg_dur = max(0.05, float(seg.end) - float(seg.start))
@@ -1519,7 +1586,7 @@ def _transcribe_cached_clip_chunks(
                         "end": round(float(seg.end) + chunk_offset, 3),
                         "text": seg_text,
                         "words": words_list,
-                        "detected_language": chosen_lang,
+                        "detected_language": seg_lang,
                     }
                 )
         out_segments.extend(split_segments_on_word_gaps(clip_raw, max_gap_seconds=0.40))
@@ -1675,35 +1742,61 @@ def retranscribe_clip_windows(
         and secondary_model.lower() not in {"off", "none", "false", "disabled"}
         and secondary_model != precision_model
     ):
+        sec_continuous = bool(whisper_cfg.get("precision_secondary_continuous", True))
+        sec_multilingual = bool(whisper_cfg.get("precision_secondary_multilingual", True))
         sec_prompt_text = str(
             whisper_cfg.get("precision_secondary_prompt")
             or "เออ bro, clutch, spike, flash, ultimate."
         ).strip()
-        sec_prompts = {i: sec_prompt_text for i in range(len(cached_clips))} if (language == "th" and sec_prompt_text) else {}
+        explicit_sec_hotwords = str(whisper_cfg.get("precision_secondary_hotwords") or "").strip()
+        if explicit_sec_hotwords:
+            sec_hotwords = " ".join(p for p in (explicit_sec_hotwords, extra_ctx) if p).strip()
+        elif sec_continuous:
+            sec_hotwords = " ".join(p for p in (explicit_hotwords or _DEFAULT_GAMING_HOTWORDS, extra_ctx) if p).strip()
+        else:
+            sec_hotwords = ""
+
+        sec_cached_clips = (
+            [(c_start, slice_audio, [(0, len(slice_audio))], True) for c_start, slice_audio, _chunks, _vf in cached_clips]
+            if sec_continuous
+            else cached_clips
+        )
+        sec_prompts = (
+            {i: sec_prompt_text for i in range(len(sec_cached_clips))}
+            if (language == "th" and sec_prompt_text)
+            else {}
+        )
+        sec_use_auto_lang = sec_multilingual and (language == "th")
         if logger:
             logger.info(
-                "Running Dual-ASR secondary Whisper (%s, beam=%d, lang=%s) on %d clips...",
+                "Running Dual-ASR secondary Whisper (%s, beam=%d, continuous=%s, multilingual=%s, hotwords=%s) on %d clips...",
                 secondary_model,
                 beam_size,
-                language,
-                len(cached_clips),
+                sec_continuous,
+                sec_multilingual,
+                bool(sec_hotwords),
+                len(sec_cached_clips),
             )
         sec_model = None
         try:
             sec_model = WhisperModel(_resolve_ct2_model_arg(secondary_model), device=device, compute_type=compute_type)
             secondary_segments = _transcribe_cached_clip_chunks(
                 model=sec_model,
-                cached_clips=cached_clips,
+                cached_clips=sec_cached_clips,
                 sample_rate=sr,
                 language=language,
                 beam_size=beam_size,
                 min_chunk_rms=min_chunk_rms,
                 bilingual_gate=False,
-                hotwords="",
+                hotwords=sec_hotwords,
                 clip_prompts=sec_prompts,
                 filter_outros=False,
                 repetition_penalty=rep_penalty,
                 no_repeat_ngram_size=no_repeat_ngram,
+                multilingual=sec_multilingual,
+                condition_on_previous_text=sec_continuous,
+                use_auto_language=sec_use_auto_lang,
+                vad_filter_override=True if sec_continuous else None,
             )
             attach_secondary_asr_metadata(refined_segments, secondary_segments)
         except Exception as exc:

@@ -55,7 +55,10 @@ whisper:
   language: "th"
   multilingual: false
   precision_multilingual: false
-  precision_use_hotwords: false
+  precision_use_hotwords: true
+  precision_use_clip_prompt: true
+  precision_secondary_continuous: true
+  precision_secondary_multilingual: true
   word_timestamps: true
   vad_filter: true
   vad_parameters:
@@ -73,6 +76,7 @@ whisper:
 ollama:
   base_url: "http://127.0.0.1:11434/v1"
   model: "gemma4:12b"
+  pass3_model: "gemma4:12b"
   context_length: 32768
   temperature: 0.2
   timeout_seconds: 300
@@ -135,6 +139,16 @@ deepseek:
   # Recommended: keep credential in .env as DEEPSEEK_API_KEY
   api_key: ""
   timeout_seconds: 60
+
+gemini:
+  enabled: true
+  use_for_pass3_audio: true
+  model: "gemini-2.5-flash"
+  fallback_model: "gemini-3-flash-preview"
+  # Recommended: keep credential in .env as GEMINI_API_KEY
+  api_key: ""
+  timeout_seconds: 90
+  temperature: 0.1
 
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)

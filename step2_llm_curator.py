@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import base64
 import inspect
+import io
 import json
 import logging
 import os
 import re
+import time
 import unicodedata
+import wave
 from pathlib import Path
 from typing import Any
 
@@ -332,6 +335,233 @@ class DeepSeekTextClient:
     def unload_model(self) -> None:
         """Remote API uses zero local GPU VRAM; never call Ollama unload."""
         return None
+
+
+class GeminiAudioClient:
+    """HTTP client for Gemini Multimodal Audio+Vision JSON generation (Pass 3 subtitle verification)."""
+
+    supports_vision: bool = True
+    supports_audio: bool = True
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        fallback_model: str = "",
+        temperature: float = 0.1,
+        timeout_seconds: int = 90,
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        logger: logging.Logger | None = None,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip() or "gemini-2.5-flash"
+        self.fallback_model = fallback_model.strip()
+        self.temperature = temperature
+        self.timeout_seconds = timeout_seconds
+        self.base_url = base_url.rstrip("/")
+        self.logger = logger
+
+    def _sanitize_error(self, exc: Exception) -> str:
+        msg = str(exc)
+        if self.api_key:
+            msg = msg.replace(self.api_key, "[REDACTED]")
+        return msg
+
+    def _post_generate(
+        self,
+        target_model: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        import requests  # type: ignore
+
+        url = f"{self.base_url}/models/{target_model}:generateContent"
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": self.api_key,
+        }
+        req_payload = dict(payload)
+        gen_cfg = dict(req_payload.get("generationConfig") or {})
+        if target_model.startswith("gemini-2.5"):
+            gen_cfg.setdefault("thinkingConfig", {"thinkingBudget": 0})
+        else:
+            gen_cfg.pop("thinkingConfig", None)
+        req_payload["generationConfig"] = gen_cfg
+
+        transient_codes = {429, 500, 502, 503, 504}
+        backoffs = (1.5, 3.0)
+        req_exc_cls = getattr(requests, "RequestException", None)
+
+        for attempt in range(len(backoffs) + 1):
+            try:
+                resp = requests.post(
+                    url,
+                    json=req_payload,
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
+                status = getattr(resp, "status_code", None)
+                if isinstance(status, int) and status in transient_codes and attempt < len(backoffs):
+                    time.sleep(backoffs[attempt])
+                    continue
+                resp.raise_for_status()
+                body = resp.json()
+                candidates = body.get("candidates") or []
+                if not candidates:
+                    raise ValueError(f"Gemini returned no candidates: {body}")
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text_out = "".join(
+                    str(p.get("text", ""))
+                    for p in parts
+                    if isinstance(p, dict) and not p.get("thought") and p.get("text")
+                ).strip()
+                if not text_out:
+                    raise ValueError(f"Gemini returned empty text parts: {body}")
+                return extract_json_payload(text_out)
+            except Exception as exc:
+                err_status = getattr(getattr(exc, "response", None), "status_code", None)
+                is_transient = (
+                    (isinstance(err_status, int) and err_status in transient_codes)
+                    or (
+                        req_exc_cls is not None
+                        and isinstance(exc, req_exc_cls)
+                        and not (isinstance(err_status, int) and err_status not in transient_codes)
+                    )
+                )
+                if is_transient and attempt < len(backoffs):
+                    time.sleep(backoffs[attempt])
+                    continue
+                sanitized = self._sanitize_error(exc)
+                if isinstance(err_status, int) and err_status in (401, 403):
+                    raise PermissionError(f"Gemini auth error ({err_status}, {target_model}): {sanitized}") from None
+                raise RuntimeError(f"Gemini request failed ({target_model}): {sanitized}") from None
+
+        raise RuntimeError(f"Gemini request failed ({target_model}) after retries.")
+
+    def chat_json(
+        self,
+        system_prompt: str,
+        user_content: str | list[dict[str, Any]],
+        temperature: float | None = None,
+    ) -> dict[str, Any]:
+        """Send multimodal text + optional WAV audio + optional JPEG frames to Gemini generateContent."""
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY is not configured.")
+
+        gemini_parts: list[dict[str, Any]] = []
+        if isinstance(user_content, list):
+            for part in user_content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    txt = str(part.get("text", ""))
+                    if txt:
+                        gemini_parts.append({"text": txt})
+                elif ptype == "audio_wav":
+                    b64 = str(part.get("audio_b64", "")).strip()
+                    if b64:
+                        gemini_parts.append({"inlineData": {"mimeType": "audio/wav", "data": b64}})
+                elif ptype == "input_audio":
+                    audio_obj = part.get("input_audio") or {}
+                    b64 = str(audio_obj.get("data", "")).strip()
+                    fmt = str(audio_obj.get("format", "wav")).strip().lower() or "wav"
+                    if b64:
+                        gemini_parts.append({"inlineData": {"mimeType": f"audio/{fmt}", "data": b64}})
+                elif ptype == "image_url":
+                    img_url = str((part.get("image_url") or {}).get("url", ""))
+                    if "," in img_url:
+                        header, b64 = img_url.split(",", 1)
+                        mime = "image/jpeg"
+                        if ":" in header and ";" in header:
+                            mime = header.split(":", 1)[1].split(";", 1)[0] or "image/jpeg"
+                        gemini_parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        else:
+            gemini_parts.append({"text": str(user_content)})
+
+        effective_temp = self.temperature if temperature is None else float(temperature)
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": gemini_parts}],
+            "generationConfig": {
+                "temperature": effective_temp,
+                "responseMimeType": "application/json",
+            },
+        }
+        try:
+            return self._post_generate(self.model, payload)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            if self.fallback_model and self.fallback_model != self.model:
+                if self.logger:
+                    self.logger.warning(
+                        "Gemini model %s failed (%s); retrying fallback model %s.",
+                        self.model,
+                        self._sanitize_error(exc),
+                        self.fallback_model,
+                    )
+                return self._post_generate(self.fallback_model, payload)
+            raise
+
+    def unload_model(self) -> None:
+        """Remote API uses zero local GPU VRAM; never call Ollama unload."""
+        return None
+
+
+def _slice_clip_wav_base64(
+    mic_wav_path: Path | None,
+    start_time: float,
+    end_time: float,
+) -> str:
+    """Slice and RMS-normalize [start_time, end_time] from mic_clean.wav into base64 16-bit PCM WAV."""
+    if mic_wav_path is None or not Path(mic_wav_path).exists():
+        return ""
+    if end_time <= start_time + 0.1:
+        return ""
+    try:
+        import numpy as np  # type: ignore
+
+        with wave.open(str(mic_wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_ch = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sr <= 0 or total_frames <= 0 or sampwidth != 2:
+                return ""
+            i0 = max(0, int(start_time * sr))
+            i1 = min(total_frames, int(end_time * sr))
+            if i1 <= i0 + int(sr * 0.1):
+                return ""
+            wf.setpos(i0)
+            raw_bytes = wf.readframes(i1 - i0)
+
+        pcm = np.frombuffer(raw_bytes, dtype=np.int16)
+        if pcm.size == 0:
+            return ""
+        if n_ch > 1:
+            pcm = pcm.reshape(-1, n_ch).mean(axis=1)
+        audio = pcm.astype(np.float32) / 32768.0
+
+        # Active-speech RMS normalization (~ -18 dBFS) with soft tanh ceiling so quiet speech is crisp
+        abs_a = np.abs(audio)
+        active = audio[abs_a > 0.004]
+        rms = float(np.sqrt(np.mean((active if active.size >= 160 else audio) ** 2)))
+        if rms > 1e-4:
+            target_rms = 10.0 ** (-18.0 / 20.0)
+            gain = min(18.0, target_rms / rms)
+            audio = np.tanh(audio * gain * 0.85) / 0.85
+            audio = np.clip(audio, -0.98, 0.98)
+
+        out_pcm = (audio * 32767.0).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sr)
+            out_wf.writeframes(out_pcm.tobytes())
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return ""
 
 
 def _format_candidates_for_pass1(
@@ -1053,11 +1283,13 @@ def _build_pass3a_messages(
     anchor_segs: list[dict[str, Any]],
     verify_cfg: dict[str, Any],
     allow_vision: bool = True,
+    audio_wav_b64: str = "",
 ) -> tuple[str, str | list[dict[str, Any]]]:
-    """Build Pass 3a prompt: Thai+English contextual & phonetic Whisper hallucination repair."""
+    """Build Pass 3a prompt: Audio-native + Thai/English contextual & phonetic repair."""
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
     noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     glossary_hint = _format_glossary_hint(verify_cfg)
+    has_audio = bool(audio_wav_b64)
 
     line_rows: list[str] = []
     has_dual_asr = any(bool(s.get("secondary_text")) for s in anchor_segs)
@@ -1093,6 +1325,14 @@ def _build_pass3a_messages(
         for m in (clip.get("edit_markers") or [])
         if isinstance(m, dict) and m.get("note")
     )
+    audio_rule = (
+        "0. AUDIO-NATIVE LISTENING: You are hearing the actual normalized clip WAV audio! "
+        "Listen directly to the spoken Thai & English dialogue alongside the Whisper reference lines (`primary_th` / `secondary_bi`). "
+        "Reconstruct exact Thai + English code-switching (e.g., `Valorant`, `TikTok`, `AI`, `Spray Master`, `ACE`, `ซีนคมๆ`, "
+        "`Robux`, `clutch`, `flawless`) directly from what you hear, even when Whisper misheard or flagged LOW_CONF/NOISE_GUARD.\n"
+        if has_audio
+        else ""
+    )
     dual_rule = (
         "1b. Dual-ASR Fusion: When `secondary_bi` (Whisper large-v3) appears alongside `primary_th` (Thonburian), "
         "fuse both! Keep `primary_th` for Thai grammar/casual slang and use `secondary_bi` to decode English gaming callouts "
@@ -1101,16 +1341,23 @@ def _build_pass3a_messages(
         if has_dual_asr
         else ""
     )
+    noise_rule = (
+        "2. Audio Grounding: Use the raw audio to transcribe only what is actually spoken in each timestamp span; "
+        "if a timestamp span is pure silence, breath, or unintelligible gunfire, keep `raw` cleanly.\n"
+        if has_audio
+        else "2. NOISE_GUARD (avg_prob < 0.20): NEVER invent, guess, or fabricate Thai dialogue or profanity out of ultra-low-confidence noise "
+        "(e.g. never turn 'nice' or unintelligible fragments into guessed Thai sentences). Preserve raw phrasing cleanly.\n"
+    )
     sys_msg = (
         "You are a Thai+English gaming & variety livestream subtitle repair specialist (Pass 3a).\n"
-        "Your job is to reconstruct the exact spoken words from Whisper ASR transcripts without inventing dialogue.\n"
+        "Your job is to reconstruct the exact spoken words from the clip without inventing dialogue.\n"
         "RULES:\n"
+        f"{audio_rule}"
         "1. Repair Thai-phonetic gaming loanwords & Whisper mishearings back to crisp Thai+English gaming slang "
         "(e.g. 'โรบัค'/'โลบัค'->'Robux', 'แวลอแรนต์'->'Valorant', 'ฟ้าวล้าค์'->'ฟลอว์เลส', 'STEEM'->'สตรีม', "
         "'โอนไลฟ์'->'ออนไลฟ์', 'บรู'->'โบร', 'อัตติ'->'อัลติ', 'งโหด'->'โหด', 'BRO ค'->'โบร'; keep ฟลอว์เลส/คลัทช์/สไปค์/อัลติ clean).\n"
         f"{dual_rule}"
-        "2. NOISE_GUARD (avg_prob < 0.20): NEVER invent, guess, or fabricate Thai dialogue or profanity out of ultra-low-confidence noise "
-        "(e.g. never turn 'nice' or unintelligible fragments into guessed Thai sentences). Preserve raw phrasing cleanly.\n"
+        f"{noise_rule}"
         "3. Preserve natural Thai spoken particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, เนี่ย, ดิ, ป่ะ, ว่ะ, เว้ย, โคตร, จัด).\n"
         "4. Keep English words/sentences in English with accurate spelling & casing (NEVER translate English lines into Thai).\n"
         "5. Keep strict 1-to-1 line count: NEVER drop, merge, split, or move dialogue across numbered IDs. Return one entry per ID.\n"
@@ -1127,13 +1374,13 @@ def _build_pass3a_messages(
         + "\n".join(line_rows)
     )
 
-    if not allow_vision:
-        return sys_msg, user_text
-    keyframes = _select_pass3_keyframes(clip, verify_cfg)
-    if not keyframes:
+    keyframes = _select_pass3_keyframes(clip, verify_cfg) if allow_vision else []
+    if not has_audio and not keyframes:
         return sys_msg, user_text
 
     parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    if has_audio:
+        parts.append({"type": "audio_wav", "audio_b64": audio_wav_b64})
     for kf in keyframes:
         parts.append(
             {
@@ -1150,6 +1397,7 @@ def _build_pass3b_messages(
     pass3a_texts: dict[int, str],
     pass3a_hooks: list[str],
     verify_cfg: dict[str, Any],
+    audio_grounded: bool = False,
 ) -> tuple[str, str]:
     """Build Pass 3b prompt: strict Thai orthography/particles, English spelling, and Whisper-fidelity audit."""
     high_thresh = float(verify_cfg.get("high_confidence_threshold", 0.85))
@@ -1162,7 +1410,7 @@ def _build_pass3b_messages(
         cand = pass3a_texts.get(s["id"], s["raw_text"])
         eff_prob = float(s.get("effective_prob", s["avg_prob"]))
         if eff_prob < noise_thresh:
-            conf_tag = "NOISE_GUARD"
+            conf_tag = "AUDIO_RESCUED" if audio_grounded else "NOISE_GUARD"
         elif s["avg_prob"] >= high_thresh and not s["low_conf"]:
             conf_tag = "HIGH_CONF"
         elif s["low_conf"]:
@@ -1180,15 +1428,22 @@ def _build_pass3b_messages(
             f"draft={json.dumps(cand, ensure_ascii=False)}"
         )
 
+    fidelity_rule = (
+        "3. Audio-Grounded Fidelity: `draft` was transcribed directly from the clip audio in Pass 3a. "
+        "Do NOT revert `AUDIO_RESCUED` lines back to garbled Whisper `raw`; only fix Thai spelling/tone marks, "
+        "English casing/gaming terms, and Thai-English spacing. Never leak text from an adjacent ID.\n"
+        if audio_grounded
+        else "3. Anti-Hallucination & NOISE_GUARD: for HIGH_CONF lines, keep faithful to `raw`. For NOISE_GUARD lines (avg_prob < 0.20), "
+        "revert any guessed/invented words back to `raw` unless fixing a tiny obvious typo/casing. Never leak text from an adjacent ID.\n"
+    )
     sys_msg = (
         "You are a strict Thai+English subtitle proofreader & Whisper-fidelity auditor (Pass 3b).\n"
         "Audit every `draft` line against `raw` Whisper speech and surrounding clip dialogue:\n"
         "1. Thai Spelling & Spoken Particles: fix Thai spelling/tone marks/vowels and ensure natural spoken particles "
         "(นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) without turning casual speech into stiff textbook Thai.\n"
-        "2. English & Gaming Loanwords: verify English words/gaming terms (Robux, Steam, YouTube, Valorant, bro, clutch, flawless, spike, GG) "
+        "2. English & Gaming Loanwords: verify English words/gaming terms (Robux, Steam, YouTube, Valorant, TikTok, AI, Spray Master, ACE, bro, clutch, flawless, spike, GG) "
         "are spelled & capitalized cleanly with clean spacing between Thai and English words. Never translate English to Thai.\n"
-        "3. Anti-Hallucination & NOISE_GUARD: for HIGH_CONF lines, keep faithful to `raw`. For NOISE_GUARD lines (avg_prob < 0.20), "
-        "revert any guessed/invented words back to `raw` unless fixing a tiny obvious typo/casing. Never leak text from an adjacent ID.\n"
+        f"{fidelity_rule}"
         "4. Keep exact 1-to-1 IDs: never drop, merge, or reorder IDs.\n"
         f"5. Audit `hook_options` (3 hooks, <= {max_hook_chars} chars each, zero AI clichés like 'เมื่อ...' or 'จังหวะนี้คือที่สุด').\n"
         'Return STRICT JSON ONLY: {"verified_lines": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
@@ -1209,12 +1464,13 @@ def _is_valid_pass3_candidate(
     avg_prob: float,
     max_ratio: float,
     noise_thresh: float,
+    allow_audio_rescue: bool = False,
 ) -> bool:
     if not candidate_text:
         return False
     if _is_hallucinated_expansion(raw_text, candidate_text, max_ratio):
         return False
-    if _is_unsupported_noise_guess(raw_text, candidate_text, avg_prob, noise_thresh):
+    if not allow_audio_rescue and _is_unsupported_noise_guess(raw_text, candidate_text, avg_prob, noise_thresh):
         return False
     return True
 
@@ -1225,7 +1481,8 @@ def _verify_single_clip_subtitles(
     transcript_segments: list[dict[str, Any]],
     verify_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
-    fallback_factory: Any = None,
+    fallback_factories: list[Any] | None = None,
+    mic_wav_path: Path | None = None,
 ) -> tuple[Any, bool]:
     """Run Pass 3a + Pass 3b subtitle verification on a single clip with strict timestamp/line lock."""
     low_thresh = float(verify_cfg.get("low_confidence_threshold", 0.60))
@@ -1241,45 +1498,68 @@ def _verify_single_clip_subtitles(
         return llm, False
 
     active_llm = llm
-    switched_to_fallback = False
+    used_ollama = not isinstance(active_llm, (GeminiAudioClient, DeepSeekTextClient))
+    primary_auth_failed = False
     passes_run: list[str] = []
     pass3a_map: dict[int, str] = {}
     working_hooks = list(clip.get("hook_options") or [])
 
-    def _invoke_with_fallback(build_fn: Any, temp: float) -> dict[str, Any]:
-        nonlocal active_llm, switched_to_fallback
-        allow_vis = bool(getattr(active_llm, "supports_vision", True))
-        sys_msg, usr_msg = build_fn(allow_vis)
-        try:
-            return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
-        except Exception as exc:
-            if fallback_factory is not None and not switched_to_fallback:
-                if logger:
-                    logger.warning(
-                        "Pass 3 primary LLM (%s) failed for %s (%s); falling back to local Ollama.",
-                        getattr(active_llm, "model", "remote"),
-                        clip.get("clip_id"),
-                        exc,
-                    )
-                active_llm = fallback_factory()
-                switched_to_fallback = True
-                allow_vis = bool(getattr(active_llm, "supports_vision", True))
-                sys_msg, usr_msg = build_fn(allow_vis)
-                return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
-            raise
-
-    # Pass 3a: Contextual & phonetic repair
-    try:
-        resp_3a = _invoke_with_fallback(
-            lambda allow_vis: _build_pass3a_messages(clip, anchor_segs, verify_cfg, allow_vision=allow_vis),
-            temp_3a,
+    clip_audio_b64 = ""
+    if bool(getattr(active_llm, "supports_audio", False)) and mic_wav_path is not None:
+        clip_audio_b64 = _slice_clip_wav_base64(
+            mic_wav_path,
+            float(clip["start_time"]),
+            float(clip["end_time"]),
         )
+
+    def _invoke_with_fallback(build_fn: Any, temp: float) -> dict[str, Any]:
+        nonlocal active_llm, used_ollama, primary_auth_failed
+        while True:
+            allow_vis = bool(getattr(active_llm, "supports_vision", True))
+            allow_aud = bool(getattr(active_llm, "supports_audio", False)) and bool(clip_audio_b64)
+            sys_msg, usr_msg = build_fn(allow_vis, allow_aud)
+            try:
+                return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
+            except Exception as exc:
+                if active_llm is llm and isinstance(exc, PermissionError):
+                    primary_auth_failed = True
+                if fallback_factories:
+                    next_factory = fallback_factories.pop(0)
+                    if logger:
+                        logger.warning(
+                            "Pass 3 LLM (%s) failed for %s (%s); switching to next fallback.",
+                            getattr(active_llm, "model", "remote"),
+                            clip.get("clip_id"),
+                            exc,
+                        )
+                    active_llm = next_factory()
+                    if not isinstance(active_llm, (GeminiAudioClient, DeepSeekTextClient)):
+                        used_ollama = True
+                    continue
+                raise
+
+    # Pass 3a: Audio-native (if Gemini+WAV) or contextual & phonetic repair
+    used_audio_in_3a = False
+    try:
+        def _build_3a(allow_vis: bool, allow_aud: bool) -> tuple[str, str | list[dict[str, Any]]]:
+            nonlocal used_audio_in_3a
+            used_audio_in_3a = allow_aud
+            return _build_pass3a_messages(
+                clip,
+                anchor_segs,
+                verify_cfg,
+                allow_vision=allow_vis,
+                audio_wav_b64=clip_audio_b64 if allow_aud else "",
+            )
+
+        resp_3a = _invoke_with_fallback(_build_3a, temp_3a)
         passes_run.append("3a")
         pass3a_map = _parse_line_map(resp_3a, ("repairs", "verified_lines", "lines"))
         hooks_3a = [str(h).strip() for h in (resp_3a.get("hook_options") or []) if str(h).strip()]
         if hooks_3a:
             working_hooks = hooks_3a
     except Exception as exc:
+        used_audio_in_3a = False
         if logger:
             logger.warning("Pass 3a failed for %s (%s); keeping prior lines.", clip.get("clip_id"), exc)
 
@@ -1294,7 +1574,9 @@ def _verify_single_clip_subtitles(
             else raw_norm
         )
         cand = _normalize_subtitle_text(pass3a_map.get(s["id"], baseline))
-        if not _is_valid_pass3_candidate(s["raw_text"], cand, eff_prob, max_ratio, noise_thresh):
+        if not _is_valid_pass3_candidate(
+            s["raw_text"], cand, eff_prob, max_ratio, noise_thresh, allow_audio_rescue=used_audio_in_3a
+        ):
             cand = _normalize_subtitle_text(baseline) or raw_norm
         stage_a_texts[s["id"]] = cand
 
@@ -1303,8 +1585,8 @@ def _verify_single_clip_subtitles(
     if two_step and passes_run:
         try:
             resp_3b = _invoke_with_fallback(
-                lambda _allow_vis: _build_pass3b_messages(
-                    clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg
+                lambda _allow_vis, _allow_aud: _build_pass3b_messages(
+                    clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg, audio_grounded=used_audio_in_3a
                 ),
                 temp_3b,
             )
@@ -1326,7 +1608,9 @@ def _verify_single_clip_subtitles(
         chosen = stage_a
         if s["id"] in pass3b_map:
             cand_b = _normalize_subtitle_text(pass3b_map[s["id"]])
-            if _is_valid_pass3_candidate(s["raw_text"], cand_b, eff_prob, max_ratio, noise_thresh):
+            if _is_valid_pass3_candidate(
+                s["raw_text"], cand_b, eff_prob, max_ratio, noise_thresh, allow_audio_rescue=used_audio_in_3a
+            ):
                 chosen = cand_b
         if chosen != raw_norm:
             lines_modified += 1
@@ -1344,16 +1628,23 @@ def _verify_single_clip_subtitles(
         fallback_hooks=list(clip.get("hook_options") or []),
         max_chars=max_hook_chars,
     )
-    provider_name = "deepseek" if isinstance(active_llm, DeepSeekTextClient) else "ollama"
+    if isinstance(active_llm, GeminiAudioClient):
+        provider_name = "gemini_audio"
+    elif isinstance(active_llm, DeepSeekTextClient):
+        provider_name = "deepseek"
+    else:
+        provider_name = "ollama"
     clip["subtitle_verification"] = {
         "enabled": True,
         "two_step": two_step,
         "provider": provider_name,
+        "audio_grounded": used_audio_in_3a,
         "passes_run": passes_run,
         "lines_total": len(final_segments),
         "lines_modified": lines_modified,
+        "primary_auth_failed": primary_auth_failed,
     }
-    return active_llm, switched_to_fallback
+    return active_llm, used_ollama
 
 
 def _persist_verified_step2_output(
@@ -1393,6 +1684,31 @@ def _resolve_data_root(config: dict[str, Any]) -> Path | None:
     return None
 
 
+def _make_gemini_audio_client(
+    config: dict[str, Any],
+    verify_cfg: dict[str, Any],
+    logger: logging.Logger | None = None,
+) -> GeminiAudioClient | None:
+    """Create a GeminiAudioClient when enabled, audio-Pass-3 is enabled, and GEMINI_API_KEY is present."""
+    gemini_cfg = config.get("gemini") or {}
+    if not bool(gemini_cfg.get("enabled", True)):
+        return None
+    if not bool(gemini_cfg.get("use_for_pass3_audio", True)):
+        return None
+    api_key = str(gemini_cfg.get("api_key") or os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    return GeminiAudioClient(
+        api_key=api_key,
+        model=str(gemini_cfg.get("model", "gemini-2.5-flash")),
+        fallback_model=str(gemini_cfg.get("fallback_model", "")),
+        temperature=float(gemini_cfg.get("temperature", verify_cfg.get("pass3a_temperature", 0.1))),
+        timeout_seconds=int(gemini_cfg.get("timeout_seconds", 90)),
+        base_url=str(gemini_cfg.get("base_url", "https://generativelanguage.googleapis.com/v1beta")),
+        logger=logger,
+    )
+
+
 def _make_deepseek_client(
     config: dict[str, Any],
     use_flag: str,
@@ -1425,9 +1741,10 @@ def _make_ollama_pass3_client(
     verify_cfg: dict[str, Any],
     logger: logging.Logger | None = None,
 ) -> OllamaClient:
+    pass3_model = str(ollama_cfg.get("pass3_model") or ollama_cfg.get("model", "gemma4:12b")).strip() or "gemma4:12b"
     return OllamaClient(
         base_url=str(ollama_cfg.get("base_url", "http://127.0.0.1:11434/v1")),
-        model=str(ollama_cfg.get("model", "gemma4:12b")),
+        model=pass3_model,
         context_length=int(ollama_cfg.get("context_length", 32768)),
         temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
         timeout_seconds=int(ollama_cfg.get("timeout_seconds", 300)),
@@ -1442,6 +1759,7 @@ def verify_and_proofread_subtitles(
     client: Any | None = None,
     run_dir: Path | None = None,
     logger: logging.Logger | None = None,
+    mic_wav_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run dedicated two-step Pass 3a+3b Thai/English subtitle verification & proofreading."""
     if not clips:
@@ -1475,44 +1793,82 @@ def verify_and_proofread_subtitles(
     if not transcript_segments and not any(c.get("corrected_segments") for c in clips):
         return clips
 
-    fallback_factory = None
+    resolved_wav = Path(mic_wav_path) if mic_wav_path is not None else None
+    has_wav = resolved_wav is not None and resolved_wav.exists()
+    fallback_factories: list[Any] = []
+
     if client is not None:
-        active_llm: Any = client
-        used_local_ollama = isinstance(client, OllamaClient) or not isinstance(client, DeepSeekTextClient)
+        primary_llm: Any = client
+        used_local_ollama = not isinstance(client, (GeminiAudioClient, DeepSeekTextClient))
     else:
-        ds_client = _make_deepseek_client(
+        gemini_client = (
+            _make_gemini_audio_client(config, verify_cfg, logger=logger)
+            if has_wav
+            else None
+        )
+        ds_factory = lambda: _make_deepseek_client(
             config=config,
             use_flag="use_for_pass3",
             default_use=True,
             temperature=float(verify_cfg.get("pass3a_temperature", 0.15)),
             logger=logger,
         )
-        if ds_client is not None:
-            active_llm = ds_client
-            fallback_factory = lambda: _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
-            used_local_ollama = False
-            if logger:
-                logger.info("Using DeepSeek (%s) for text-only Pass 3 subtitle verification.", active_llm.model)
-        else:
-            active_llm = _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
-            used_local_ollama = True
+        ollama_factory = lambda: _make_ollama_pass3_client(ollama_cfg, verify_cfg, logger=logger)
 
+        if gemini_client is not None:
+            primary_llm = gemini_client
+            used_local_ollama = False
+            # Priority fallback chain: Gemini Audio -> DeepSeek Text (if keyed) -> Local Ollama
+            ds_probe = ds_factory()
+            if ds_probe is not None:
+                fallback_factories.append(ds_factory)
+            fallback_factories.append(ollama_factory)
+            if logger:
+                logger.info(
+                    "Using Gemini Audio (%s) for audio-native Pass 3 subtitle verification.",
+                    primary_llm.model,
+                )
+        else:
+            ds_client = ds_factory()
+            if ds_client is not None:
+                primary_llm = ds_client
+                fallback_factories.append(ollama_factory)
+                used_local_ollama = False
+                if logger:
+                    logger.info("Using DeepSeek (%s) for text-only Pass 3 subtitle verification.", primary_llm.model)
+            else:
+                primary_llm = ollama_factory()
+                used_local_ollama = True
+
+    last_ollama_llm: Any = primary_llm if used_local_ollama else None
+    primary_auth_disabled = False
     try:
         for clip in clips:
-            active_llm, switched = _verify_single_clip_subtitles(
-                llm=active_llm,
+            clip_start_llm = primary_llm
+            clip_fallbacks = list(fallback_factories)
+            if primary_auth_disabled and clip_fallbacks:
+                clip_start_llm = clip_fallbacks.pop(0)()
+                if not isinstance(clip_start_llm, (GeminiAudioClient, DeepSeekTextClient)):
+                    used_local_ollama = True
+                    last_ollama_llm = clip_start_llm
+            clip_llm, clip_used_ollama = _verify_single_clip_subtitles(
+                llm=clip_start_llm,
                 clip=clip,
                 transcript_segments=transcript_segments,
                 verify_cfg=verify_cfg,
                 logger=logger,
-                fallback_factory=fallback_factory,
+                fallback_factories=clip_fallbacks,
+                mic_wav_path=resolved_wav if has_wav else None,
             )
-            if switched:
+            if (clip.get("subtitle_verification") or {}).pop("primary_auth_failed", False):
+                primary_auth_disabled = True
+            if clip_used_ollama:
                 used_local_ollama = True
+                last_ollama_llm = clip_llm
     finally:
         if used_local_ollama:
-            if bool(ollama_cfg.get("unload_after_use", True)):
-                active_llm.unload_model()
+            if bool(ollama_cfg.get("unload_after_use", True)) and last_ollama_llm is not None:
+                last_ollama_llm.unload_model()
             release_cuda_memory(logger=logger)
 
     _persist_verified_step2_output(run_dir, clips, logger=logger)
@@ -1526,6 +1882,7 @@ def refine_curated_clips_transcripts(
     client: OllamaClient | None = None,
     run_dir: Path | None = None,
     logger: logging.Logger | None = None,
+    mic_wav_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Backward-compatible entrypoint delegating to two-step `verify_and_proofread_subtitles`."""
     return verify_and_proofread_subtitles(
@@ -1535,6 +1892,7 @@ def refine_curated_clips_transcripts(
         client=client,
         run_dir=run_dir,
         logger=logger,
+        mic_wav_path=mic_wav_path,
     )
 
 
@@ -2083,12 +2441,14 @@ def main() -> None:
     step1_data = json.loads((run_dir / "step1_output.json").read_text(encoding="utf-8"))
     step1_data = mine_quote_candidates(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
     step2_out = run_step2(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
+    mic_wav_str = step1_data.get("mic_wav_path")
     verify_and_proofread_subtitles(
         config=cfg,
         clips=step2_out.get("selected_clips") or [],
         transcript_segments=step1_data.get("transcript_segments") or [],
         run_dir=run_dir,
         logger=logger,
+        mic_wav_path=Path(mic_wav_str) if mic_wav_str else None,
     )
 
 

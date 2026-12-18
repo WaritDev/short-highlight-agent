@@ -403,8 +403,8 @@ def run_pipeline(
 
     # Step 2b (Precision Polish & Dedicated Subtitle Verification):
     # 1) While Ollama is unloaded (16GB VRAM safety), optionally re-transcribe selected clips
-    #    with VAD-gated bilingual Whisper and unload Whisper before Ollama reloads.
-    # 2) Run dedicated two-step Pass 3a+3b Thai+English subtitle proofreading via gemma4:12b.
+    #    with Dual-ASR Whisper and unload Whisper before any local LLM reloads.
+    # 2) Run Pass 3a+3b Thai+English subtitle proofreading (Gemini 2.5 Flash Audio -> DeepSeek -> Ollama).
     mic_wav_str = step1_data.get("mic_wav_path")
     selected_clips = step2_data.get("selected_clips") or []
     if selected_clips:
@@ -451,6 +451,7 @@ def run_pipeline(
             config=config,
             clips=selected_clips,
             transcript_segments=step1_data.get("transcript_segments") or [],
+            mic_wav_path=Path(mic_wav_str) if (mic_wav_str and Path(mic_wav_str).exists()) else None,
             run_dir=run_dir,
             logger=logger,
         )
