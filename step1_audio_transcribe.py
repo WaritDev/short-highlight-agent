@@ -33,10 +33,12 @@ _RANGE_LINE_RE = re.compile(r"^\s*([0-9]+(?::[0-9]{1,2})*(?:\.[0-9]+)?)\s*-\s*([
 
 # Concise natural Thai+English gaming prompt (strictly spoken callouts; avoid platform meta-words)
 _DEFAULT_BILINGUAL_INITIAL_PROMPT = (
-    "เออ bro, nice try, clutch, spike, eco, mid, push, peek, low, flawless, GG, เอาดิ, สวยเพื่อน."
+    "โอ้ย site A, site B, site C, mid, spike, bait, flank, cover, clutch, ace, "
+    "Vandal, Phantom, Omen, Jett, Reyna, Clove, ชุบหน่อย, อัลติ, สวยเพื่อน."
 )
 _DEFAULT_GAMING_HOTWORDS = (
-    "Valorant bro clutch spike eco mid push peek open low flawless GG nice try แคมป์ อัลติ ชุบ สวย"
+    "Valorant site A site B site C mid spike bait flank cover clutch ace "
+    "Vandal Phantom Omen Jett Reyna Clove eco peek GG โอ้ย สวย ชุบหน่อย อัลติ"
 )
 # Detect stray non-Thai/non-English scripts (Japanese, CJK, Hangul, Cyrillic, Arabic, Latin diacritics)
 _FOREIGN_SCRIPT_RE = re.compile(
@@ -1280,34 +1282,34 @@ def _normalize_speech_rms(
     return scaled.astype(np.float32)
 
 
-def extract_clip_wav_bytes(
+def _slice_and_resample_wav(
     wav_path: Path,
     start_time: float,
     end_time: float,
-    sample_rate: int = 16000,
-) -> bytes:
-    """Slice [start_time, end_time] from wav_path, normalize speech loudness, and encode as mono 16-bit PCM WAV bytes."""
+    target_sample_rate: int,
+) -> tuple[int, Any] | None:
+    """Read [start_time, end_time] mono float32 audio from wav_path and resample to target_sample_rate."""
     path = Path(wav_path)
     if not path.exists():
-        return b""
+        return None
     c_start = max(0.0, float(start_time))
     c_end = float(end_time)
     if c_end <= c_start:
-        return b""
+        return None
 
     sr, wav_audio = _read_wav_mono_float32(path)
     if sr <= 0 or getattr(wav_audio, "size", 0) == 0:
-        return b""
+        return None
 
     i0 = max(0, int(c_start * sr))
     i1 = min(int(wav_audio.size), int(c_end * sr))
     if i1 <= i0:
-        return b""
+        return None
 
     import numpy as np  # type: ignore
 
     clip_audio = np.asarray(wav_audio[i0:i1], dtype=np.float32)
-    out_sr = int(sample_rate) if int(sample_rate) > 0 else sr
+    out_sr = int(target_sample_rate) if int(target_sample_rate) > 0 else sr
     if sr != out_sr:
         try:
             from math import gcd
@@ -1320,14 +1322,52 @@ def extract_clip_wav_bytes(
             x_old = np.linspace(0.0, 1.0, num=clip_audio.size, endpoint=False)
             x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
             clip_audio = np.interp(x_new, x_old, clip_audio).astype(np.float32)
+    return out_sr, clip_audio
 
-    norm_audio = _normalize_speech_rms(
+
+def extract_clip_wav_bytes(
+    wav_path: Path,
+    start_time: float,
+    end_time: float,
+    sample_rate: int = 16000,
+    overlay_wav_path: Path | None = None,
+    overlay_gain: float = 0.25,
+) -> bytes:
+    """Slice [start_time, end_time] from wav_path (plus optional soft overlay track) as mono 16-bit PCM WAV bytes."""
+    sliced = _slice_and_resample_wav(wav_path, start_time, end_time, sample_rate)
+    if sliced is None:
+        return b""
+
+    import numpy as np  # type: ignore
+
+    out_sr, clip_audio = sliced
+    mixed = _normalize_speech_rms(
         clip_audio,
         sample_rate=out_sr,
         target_rms_db=-18.0,
         peak_ceiling=0.95,
     )
-    pcm16 = (np.clip(norm_audio, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+    gain = max(0.0, float(overlay_gain))
+    if overlay_wav_path is not None and gain > 0.0:
+        overlay = _slice_and_resample_wav(overlay_wav_path, start_time, end_time, out_sr)
+        if overlay is not None:
+            _, overlay_audio = overlay
+            overlay_norm = _normalize_speech_rms(
+                overlay_audio,
+                sample_rate=out_sr,
+                target_rms_db=-18.0,
+                peak_ceiling=0.95,
+            )
+            n = min(mixed.size, overlay_norm.size)
+            if n > 0:
+                mixed = mixed.copy()
+                mixed[:n] = mixed[:n] + (overlay_norm[:n] * gain)
+                max_abs = float(np.max(np.abs(mixed)))
+                if max_abs > 0.95:
+                    mixed = (np.tanh(mixed / 0.95) * 0.95).astype(np.float32)
+
+    pcm16 = (np.clip(mixed, -1.0, 1.0) * 32767.0).astype(np.int16)
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)

@@ -2564,6 +2564,180 @@ class TestV4SelfImprovingUpgrades(unittest.TestCase):
             for agent_md in ("transcriber-asr.md", "curator-vision.md", "audio-proofreader.md", "editor-resolve-render.md"):
                 self.assertTrue((PROJECT_ROOT / "hermes" / "agents" / agent_md).is_file())
 
+    def test_game_profile_chunked_audio_first_pass3_and_game_ref_mix(self) -> None:
+        import io
+        import wave
+        import numpy as np  # type: ignore
+        from scipy.io import wavfile
+
+        # 1. Dynamic game profile loading & IRL/Just Chatting bypass
+        live_cfg = pipeline_utils.load_config(PROJECT_ROOT / "config.yaml")
+        self.assertEqual(live_cfg["streamer"]["default_game"], "valorant")
+        self.assertEqual(live_cfg["ollama"]["subtitle_verification"]["audio_chunk_seconds"], 20.0)
+        self.assertTrue(live_cfg["ollama"]["subtitle_verification"]["include_game_reference_audio"])
+        self.assertAlmostEqual(live_cfg["ollama"]["subtitle_verification"]["max_length_expansion_ratio"], 3.2)
+
+        val_prof = step2_llm_curator.load_game_profile("Valorant", config=live_cfg)
+        self.assertEqual(val_prof["game_id"], "valorant")
+        self.assertIn("site A", val_prof["callouts_and_tactics"])
+        self.assertIn("Jett", val_prof["agents"])
+        self.assertEqual(step2_llm_curator.load_game_profile("Just Chatting", config=live_cfg), {})
+
+        irl_clip = {"scene_type": "irl_chatting", "detected_game": "Just Chatting"}
+        self.assertEqual(step2_llm_curator._resolve_clip_game_profile(irl_clip, config=live_cfg), {})
+        val_clip = {"scene_type": "clutch_or_kill", "detected_game": "Valorant"}
+        self.assertEqual(
+            step2_llm_curator._resolve_clip_game_profile(val_clip, config=live_cfg)["game_id"], "valorant"
+        )
+
+        # 2. Pass 2 detected_game & visible_context extraction & preservation
+        p2_content = step2_llm_curator._build_pass2_content({"clip_id": "clip_01"}, [])
+        self.assertIn("detected_game", p2_content[0]["text"])
+        self.assertIn("visible_context", p2_content[0]["text"])
+
+        norm = step2_llm_curator._normalize_clip(
+            {
+                "clip_id": "clip_01",
+                "viral_score": 8.8,
+                "start_time": 1.0,
+                "end_time": 35.0,
+                "detected_game": "Valorant",
+                "visible_context": ["Map: Ascent", "Site B", "Vandal"],
+                "hook_options": ["ตึงจัด"],
+            },
+            idx=1,
+            video_duration=60.0,
+            transcript_segments=[],
+            spikes=[],
+        )
+        self.assertEqual(norm["detected_game"], "Valorant")
+        self.assertEqual(norm["visible_context"], ["Map: Ascent", "Site B", "Vandal"])
+        dst_meta: dict = {}
+        step2_llm_curator._copy_clip_metadata(norm, dst_meta)
+        self.assertEqual(dst_meta["detected_game"], "Valorant")
+        self.assertEqual(dst_meta["visible_context"], ["Map: Ascent", "Site B", "Vandal"])
+
+        # 3. Track 3 soft reference mix in extract_clip_wav_bytes & _slice_clip_wav_base64
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sr = 16000
+            dur = 36.0
+            t = np.linspace(0.0, dur, int(sr * dur), endpoint=False)
+            mic_wav = tmp / "mic_clean.wav"
+            game_wav = tmp / "game_clean.wav"
+            # Quiet mic in [25..28s], active Discord callout in game_wav at [25..28s]
+            mic_sig = 0.015 * np.sin(2.0 * np.pi * 350.0 * t)
+            mic_sig[int(25 * sr) : int(28 * sr)] = 0.0
+            game_sig = 0.02 * np.sin(2.0 * np.pi * 900.0 * t)
+            wavfile.write(str(mic_wav), sr, (mic_sig * 32767.0).astype(np.int16))
+            wavfile.write(str(game_wav), sr, (game_sig * 32767.0).astype(np.int16))
+
+            solo_bytes = step1_audio_transcribe.extract_clip_wav_bytes(mic_wav, 24.5, 28.5, sample_rate=16000)
+            mix_bytes = step1_audio_transcribe.extract_clip_wav_bytes(
+                mic_wav, 24.5, 28.5, sample_rate=16000, overlay_wav_path=game_wav, overlay_gain=0.25
+            )
+            with wave.open(io.BytesIO(solo_bytes), "rb") as wf_s, wave.open(io.BytesIO(mix_bytes), "rb") as wf_m:
+                arr_s = np.frombuffer(wf_s.readframes(wf_s.getnframes()), dtype=np.int16).astype(np.float32)
+                arr_m = np.frombuffer(wf_m.readframes(wf_m.getnframes()), dtype=np.int16).astype(np.float32)
+            self.assertEqual(float(np.max(np.abs(arr_s[int(0.6 * sr) : int(3.4 * sr)]))), 0.0)
+            self.assertGreater(float(np.max(np.abs(arr_m[int(0.6 * sr) : int(3.4 * sr)]))), 500.0)
+
+            b64_mix = step2_llm_curator._slice_clip_wav_base64(
+                mic_wav, 24.5, 28.5, game_wav_path=game_wav, game_ref_gain=0.25
+            )
+            self.assertTrue(len(b64_mix) > 100)
+
+            # 4. Chunked <=20s audio-relative Pass 3a batching + anti-anchor Pass 3b
+            cfg = _make_test_config(tmp)
+            cfg["streamer"] = {"default_game": "valorant", "game_profiles_dir": str(PROJECT_ROOT / "prompts" / "game_profiles")}
+            cfg["gemini"] = {"enabled": True, "use_for_pass3_audio": True, "model": "gemini-2.5-flash", "api_key": "gm-live"}
+            cfg["ollama"]["subtitle_verification"] = {
+                "enabled": True,
+                "two_step": True,
+                "audio_chunk_seconds": 20.0,
+                "include_game_reference_audio": True,
+                "max_length_expansion_ratio": 3.2,
+            }
+
+            t_segs = [
+                {"start": 1.0, "end": 4.0, "text": "เบสแอ", "avg_prob": 0.40, "words": []},
+                {"start": 14.0, "end": 18.0, "text": "บ่งมาแล้ว", "avg_prob": 0.55, "words": []},
+                {"start": 24.0, "end": 28.0, "text": "เจ้าสามเอก", "avg_prob": 0.50, "words": []},
+            ]
+            clip = {
+                "clip_id": "clip_01",
+                "start_time": 1.0,
+                "end_time": 29.0,
+                "detected_game": "Valorant",
+                "visible_context": ["Ascent", "B Main", "Omen"],
+                "hook_options": ["เบสแอจัดๆ"],
+                "corrected_segments": [
+                    {"start": 1.0, "end": 4.0, "text": "เบสแอ"},
+                    {"start": 14.0, "end": 18.0, "text": "บ่งมาแล้ว"},
+                    {"start": 24.0, "end": 28.0, "text": "เจ้าสามเอก"},
+                ],
+            }
+
+            gm_calls: list[tuple[str, object]] = []
+
+            def fake_chunked_gm(self_client, system_prompt, user_content, temperature=None):
+                gm_calls.append((system_prompt, user_content))
+                if len(gm_calls) == 1:
+                    # Batch 1: ids 0, 1 (expands short "เบสแอ" > 2.5x to test >= 3.0 audio expansion)
+                    return {
+                        "repairs": [
+                            {"id": 0, "text": "ไป B site เลยเพื่อน เดี๋ยวผม bait ให้"},
+                            {"id": 1, "text": "วาง spike แล้วนะ ระวัง flank"},
+                        ],
+                        "hook_options": ["ไป B site แล้ว bait ให้เพื่อน!"],
+                    }
+                if len(gm_calls) == 2:
+                    # Batch 2: id 2
+                    return {
+                        "repairs": [{"id": 2, "text": "เก็บ 3 ตัวที่ site A แล้วสวย"}],
+                        "hook_options": ["เก็บ 3 ตัว site A โคตรคม!"],
+                    }
+                # Pass 3b
+                return {
+                    "verified_lines": [
+                        {"id": 0, "text": "ไป B site เลยเพื่อน เดี๋ยวผม bait ให้"},
+                        {"id": 1, "text": "วาง spike แล้วนะ ระวัง flank"},
+                        {"id": 2, "text": "เก็บ 3 ตัวที่ site A แล้วสวย"},
+                    ],
+                    "hook_options": ["เก็บ 3 ตัว site A โคตรคม!"],
+                }
+
+            with mock.patch.object(step2_llm_curator.GeminiAudioClient, "chat_json", new=fake_chunked_gm):
+                verified = step2_llm_curator.verify_and_proofread_subtitles(
+                    cfg, [clip], t_segs, mic_wav_path=mic_wav, game_wav_path=game_wav
+                )
+
+            # 2 Pass 3a audio batches + 1 Pass 3b coherence audit = 3 calls
+            self.assertEqual(len(gm_calls), 3)
+            b1_sys, b1_parts = gm_calls[0]
+            b1_text = b1_parts[0]["text"]
+            b2_text = gm_calls[1][1][0]["text"]
+            self.assertIn("LISTEN FIRST", b1_sys)
+            self.assertIn("AUDIO_FIRST", b1_text)
+            self.assertNotIn("pass2_draft=", b1_text)
+            self.assertIn("Game Context: Game=Valorant | Visible UI=Ascent, B Main, Omen", b1_text)
+            self.assertIn("Phonetic Trap Hints:", b1_text)
+            # Batch 1 slice starts at 0.5s (1.0 - 0.5) -> line 0 rel start = 00:00.50
+            self.assertIn("(00:00.50-00:03.50", b1_text)
+            # Batch 2 slice starts at 23.5s (24.0 - 0.5) -> line 2 rel start = 00:00.50
+            self.assertIn("(00:00.50-00:04.50", b2_text)
+
+            # Pass 3b omits raw Whisper & includes NO Whisper Reversion rule
+            p3b_sys, p3b_text = gm_calls[2]
+            self.assertIn("NO Whisper Reversion", p3b_sys)
+            self.assertNotIn("raw=", p3b_text)
+            self.assertNotIn("secondary_bi=", p3b_text)
+
+            self.assertEqual(verified[0]["corrected_segments"][0]["text"], "ไป B site เลยเพื่อน เดี๋ยวผม bait ให้")
+            self.assertEqual(verified[0]["corrected_segments"][1]["text"], "วาง spike แล้วนะ ระวัง flank")
+            self.assertEqual(verified[0]["corrected_segments"][2]["text"], "เก็บ 3 ตัวที่ site A แล้วสวย")
+            self.assertTrue(verified[0]["subtitle_verification"]["audio_grounded"])
+
 
 if __name__ == "__main__":
     unittest.main()

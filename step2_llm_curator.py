@@ -31,7 +31,7 @@ DEFAULT_EDITOR_SYSTEM_PROMPT = """You are an elite short-form video editor and r
 3. **Teaser Cold Open (`teaser_segment`):** Identify the single most intense 1.5–2.0 second climax inside the clip (scream, huge laugh, final headshot) to be duplicated at `00:00` as a cold-open hook.
 4. **Thai + English Gaming Slang Correction (Line-by-Line Fidelity):** `faster-whisper` / Thai Whisper fine-tunes often mishear or Thai-transliterate gaming callouts (e.g., "โรบัค"/"โลบัค" -> "Robux", "แวลอแรนต์" -> "Valorant", "ฟ้าวล้าค์" -> "ฟลอว์เลส", "STEEM" -> "สตรีม", "โอนไลฟ์" -> "ออนไลฟ์", "บรู" -> "โบร", "โลวแล้ว" -> "โลว์แล้ว", "คัฟเว่อ" -> "คัฟเวอร์", "ชุบหน่อย", "ตีป้อม", "แตกหนึ่ง", "สไปค์", "คลัทช์", "อัลติ", "แคมป์มิด"). Preserve spoken Thai particles (นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) and keep English words/sentences in English with accurate spelling and casing (e.g., Robux, Steam, YouTube, Valorant, bro, clutch, flawless, GG) — NEVER translate English lines into Thai, and NEVER invent Thai dialogue out of unintelligible low-confidence noise. In `corrected_segments`, keep EVERY spoken transcript line inside `[start_time, end_time]` 1-to-1 with its exact `start`/`end` timestamps. NEVER drop lines, NEVER merge unrelated lines into one summary line, and NEVER invent dialogue that was not spoken.
 5. **Human, Trendy, Payoff-First Thai Hook Titles (`hook_options`):** Base hooks directly on the REAL punchline, fail, clutch, or reaction happening inside the clip — short, casual, spicy, relatable (MAX 26 characters!). NEVER use robotic AI clichés like "เมื่อ...", "จังหวะนี้คือที่สุด", "มาดูกันว่า", "ในคลิปนี้", "ความลับของ...", "อย่าหาทำถ้าไม่รู้", or formal written Thai. Good examples: "เพื่อนกูไม่แผ่วเลย 💀", "ปากดีปุ๊บ โดนปั๊บ 😂", "1v4 แบบงงๆ", "เอ็งใจเย็นก่อนเพื่อน", "ช็อตนี้โคตรได้!", "โดนแกงทั้งตี้ 😭".
-6. **Strict Scene Classification & Quality Filter (`scene_type`):** Classify EVERY clip's dominant visual context accurately as one of: `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, `agent_select_or_menu`, `loading_or_scoreboard`. Routine `agent_select_or_menu` and `loading_or_scoreboard` clips MUST be scored below `5.0` unless there is an unmistakable viral punchline or uncontrollable laughter. Prefer 1 genuinely great gameplay/reaction clip over 3 mediocre lobby/chat clips!
+6. **Strict Scene Classification & Quality Filter (`scene_type`, `detected_game`, `visible_context`):** Classify EVERY clip's dominant visual context accurately as one of: `clutch_or_kill`, `funny_fail_in_game`, `active_gameplay`, `irl_chatting`, `agent_select_or_menu`, `loading_or_scoreboard`. Also optionally identify `detected_game` (e.g., `"Valorant"`, `"CS2"`, `"Just Chatting"`) and `visible_context` (up to 6 concise visible UI hints like map, site, agents, weapons, score, or killfeed). Routine `agent_select_or_menu` and `loading_or_scoreboard` clips MUST be scored below `5.0` unless there is an unmistakable viral punchline or uncontrollable laughter. Prefer 1 genuinely great gameplay/reaction clip over 3 mediocre lobby/chat clips!
 7. **Dynamic Pacing Markers:** Mark exact timestamps inside the clip where DaVinci Resolve and the preview renderer should apply a `120% punch-in zoom` (`ZOOM_IN_120` on funny faces or sudden reactions) or trigger an SFX (`SFX_BOOM` for heavy impacts/climax, `SFX_WHOOSH` for quick transitions).
 8. **Manual Markers & Quote Highlights:** Candidates tagged `force_include=True` (`MANUAL_MARKER`) MUST ALWAYS be selected in `selected_clips` (tightening boundaries slightly only if dead air > 1.5s, never dropping them). Candidates tagged `QUOTE_MINER` are funny/storytelling moments that may have calm audio — judge them on comedic/story payoff, not dB volume.
 
@@ -45,6 +45,8 @@ Return a valid JSON object matching this exact schema. Do not include markdown f
       "viral_score": 8.5,
       "category": "funny_fail | intense_clutch | chat_banter | storytelling",
       "scene_type": "clutch_or_kill | funny_fail_in_game | active_gameplay | irl_chatting | agent_select_or_menu | loading_or_scoreboard",
+      "detected_game": "Valorant",
+      "visible_context": ["Ascent", "site A", "Jett", "Vandal"],
       "start_time": 1425.40,
       "end_time": 1468.10,
       "teaser_segment": {
@@ -83,6 +85,20 @@ _DEFAULT_CUSTOM_GLOSSARY = [
     "Discord",
     "OBS",
     "AI",
+    "site A",
+    "site B",
+    "site C",
+    "bait",
+    "flank",
+    "cover",
+    "clutch",
+    "ace",
+    "mid",
+    "heaven",
+    "CT",
+    "Vandal",
+    "Phantom",
+    "Operator",
     "โรบัค (Robux)",
     "แวลอแรนต์ (Valorant)",
     "ฟลอว์เลส (flawless)",
@@ -94,6 +110,113 @@ _DEFAULT_CUSTOM_GLOSSARY = [
     "คัฟเวอร์ (cover)",
     "โบร (bro)",
 ]
+_NON_GAME_PROFILE_IDS = {"irl_chatting", "just_chatting", "irl", "none"}
+_GAME_PROFILE_CACHE: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _normalize_game_id(raw_game: Any) -> str:
+    """Normalize a game name or ID (e.g. 'Valorant' -> 'valorant', 'Just Chatting' -> 'just_chatting')."""
+    text = str(raw_game or "").strip().lower()
+    if not text:
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def load_game_profile(game_id: str | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load prompts/game_profiles/<game_id>.yaml safely via yaml.safe_load with mtime caching."""
+    norm_id = _normalize_game_id(game_id)
+    if not norm_id or norm_id in _NON_GAME_PROFILE_IDS:
+        return {}
+
+    cfg = config or {}
+    resolved = cfg.get("resolved_paths") or {}
+    streamer_cfg = cfg.get("streamer") or {}
+    raw_dir = resolved.get("game_profiles_dir") or streamer_cfg.get("game_profiles_dir") or "prompts/game_profiles"
+    profiles_dir = Path(str(raw_dir))
+    if not profiles_dir.is_absolute():
+        profiles_dir = Path(__file__).resolve().parent / profiles_dir
+
+    yaml_path = profiles_dir / f"{norm_id}.yaml"
+    if not yaml_path.is_file():
+        yml_path = profiles_dir / f"{norm_id}.yml"
+        if not yml_path.is_file():
+            return {}
+        yaml_path = yml_path
+
+    try:
+        mtime_ns = yaml_path.stat().st_mtime_ns
+    except OSError:
+        return {}
+
+    cache_key = (str(yaml_path.resolve()), mtime_ns)
+    if cache_key in _GAME_PROFILE_CACHE:
+        return dict(_GAME_PROFILE_CACHE[cache_key])
+
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        profile = dict(loaded) if isinstance(loaded, dict) else {}
+    except Exception:
+        profile = {}
+
+    if profile:
+        _GAME_PROFILE_CACHE[cache_key] = profile
+    return dict(profile)
+
+
+def _resolve_clip_game_profile(clip: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Pick active game profile from clip['detected_game'] or streamer.default_game unless irl_chatting."""
+    scene_type = str(clip.get("scene_type") or "").strip().lower()
+    detected_norm = _normalize_game_id(clip.get("detected_game"))
+    if detected_norm in _NON_GAME_PROFILE_IDS:
+        return {}
+    if detected_norm:
+        profile = load_game_profile(detected_norm, config=config)
+        if profile:
+            return profile
+    if scene_type != "irl_chatting":
+        default_game = str(((config or {}).get("streamer") or {}).get("default_game") or "valorant").strip()
+        if default_game:
+            return load_game_profile(default_game, config=config)
+    return {}
+
+
+def _extract_game_profile_terms(profile: dict[str, Any]) -> list[str]:
+    """Collect deduplicated callouts, weapons, and agent names from a loaded game profile."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for section in ("callouts_and_tactics", "mechanics_and_weapons", "agents"):
+        for item in profile.get(section) or []:
+            term = str(item).strip()
+            if term and term.lower() not in seen:
+                seen.add(term.lower())
+                terms.append(term)
+    return terms
+
+
+def _format_game_profile_sections(profile: dict[str, Any], clip: dict[str, Any]) -> dict[str, str]:
+    """Format concise Game Context, Callout Glossary, and Phonetic Trap Hints for Pass 3 prompts."""
+    visible_raw = clip.get("visible_context") or []
+    visible_items = [str(v).strip() for v in visible_raw if str(v).strip()][:6] if isinstance(visible_raw, list) else []
+    game_name = str(profile.get("display_name") or profile.get("game_id") or clip.get("detected_game") or "").strip()
+
+    ctx_parts: list[str] = []
+    if game_name:
+        ctx_parts.append(f"Game={game_name}")
+    if visible_items:
+        ctx_parts.append(f"Visible UI={', '.join(visible_items)}")
+    style_guidance = str(profile.get("subtitle_style_guidance") or "").strip()
+    if style_guidance:
+        ctx_parts.append(style_guidance)
+
+    callout_terms = _extract_game_profile_terms(profile)
+    traps = [str(t).strip() for t in (profile.get("phonetic_traps") or []) if str(t).strip()]
+    return {
+        "game_context": " | ".join(ctx_parts),
+        "callout_glossary": ", ".join(callout_terms[:45]),
+        "phonetic_traps": " ; ".join(traps[:12]),
+    }
 _BANNED_HOOK_PREFIXES = ("เมื่อ",)
 _BANNED_HOOK_SUBSTRINGS = (
     "จังหวะนี้คือที่สุด",
@@ -508,49 +631,88 @@ class GeminiAudioClient:
         return None
 
 
+def _read_wav_mono_float(
+    wav_path: Path | None,
+    start_time: float,
+    end_time: float,
+) -> tuple[Any, int] | None:
+    """Read [start_time, end_time] from a 16-bit PCM WAV file into mono float32 samples [-1, 1]."""
+    if wav_path is None or not Path(wav_path).exists():
+        return None
+    if end_time <= start_time + 0.1:
+        return None
+    import numpy as np  # type: ignore
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate()
+        n_ch = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        total_frames = wf.getnframes()
+        if sr <= 0 or total_frames <= 0 or sampwidth != 2:
+            return None
+        i0 = max(0, int(start_time * sr))
+        i1 = min(total_frames, int(end_time * sr))
+        if i1 <= i0 + int(sr * 0.1):
+            return None
+        wf.setpos(i0)
+        raw_bytes = wf.readframes(i1 - i0)
+
+    pcm = np.frombuffer(raw_bytes, dtype=np.int16)
+    if pcm.size == 0:
+        return None
+    if n_ch > 1:
+        pcm = pcm.reshape(-1, n_ch).mean(axis=1)
+    return pcm.astype(np.float32) / 32768.0, sr
+
+
 def _slice_clip_wav_base64(
     mic_wav_path: Path | None,
     start_time: float,
     end_time: float,
+    game_wav_path: Path | None = None,
+    game_ref_gain: float = 0.25,
 ) -> str:
-    """Slice and RMS-normalize [start_time, end_time] from mic_clean.wav into base64 16-bit PCM WAV."""
-    if mic_wav_path is None or not Path(mic_wav_path).exists():
-        return ""
-    if end_time <= start_time + 0.1:
-        return ""
+    """Slice and RMS-normalize [start_time, end_time] from mic_clean.wav (+ optional soft Track 3 game ref)."""
     try:
         import numpy as np  # type: ignore
 
-        with wave.open(str(mic_wav_path), "rb") as wf:
-            sr = wf.getframerate()
-            n_ch = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            total_frames = wf.getnframes()
-            if sr <= 0 or total_frames <= 0 or sampwidth != 2:
-                return ""
-            i0 = max(0, int(start_time * sr))
-            i1 = min(total_frames, int(end_time * sr))
-            if i1 <= i0 + int(sr * 0.1):
-                return ""
-            wf.setpos(i0)
-            raw_bytes = wf.readframes(i1 - i0)
-
-        pcm = np.frombuffer(raw_bytes, dtype=np.int16)
-        if pcm.size == 0:
+        mic_loaded = _read_wav_mono_float(mic_wav_path, start_time, end_time)
+        if mic_loaded is None:
             return ""
-        if n_ch > 1:
-            pcm = pcm.reshape(-1, n_ch).mean(axis=1)
-        audio = pcm.astype(np.float32) / 32768.0
+        audio, sr = mic_loaded
 
-        # Active-speech RMS normalization (~ -18 dBFS) with soft tanh ceiling so quiet speech is crisp
+        # Active-speech RMS normalization (~ -18 dBFS) so quiet streamer speech is crisp
+        target_rms = 10.0 ** (-18.0 / 20.0)
         abs_a = np.abs(audio)
         active = audio[abs_a > 0.004]
         rms = float(np.sqrt(np.mean((active if active.size >= 160 else audio) ** 2)))
         if rms > 1e-4:
-            target_rms = 10.0 ** (-18.0 / 20.0)
             gain = min(18.0, target_rms / rms)
-            audio = np.tanh(audio * gain * 0.85) / 0.85
-            audio = np.clip(audio, -0.98, 0.98)
+            audio = audio * gain
+
+        # Softly mix Track 3 Game+Discord underneath normalized mic so Gemini hears callouts & game cues
+        if game_wav_path is not None and float(game_ref_gain) > 0.0:
+            game_loaded = _read_wav_mono_float(game_wav_path, start_time, end_time)
+            if game_loaded is not None:
+                g_audio, g_sr = game_loaded
+                if g_sr != sr and g_audio.size > 1 and audio.size > 1:
+                    g_audio = np.interp(
+                        np.linspace(0.0, float(g_audio.size - 1), num=audio.size, dtype=np.float32),
+                        np.arange(g_audio.size, dtype=np.float32),
+                        g_audio,
+                    ).astype(np.float32)
+                if g_audio.size < audio.size:
+                    g_audio = np.pad(g_audio, (0, audio.size - g_audio.size))
+                elif g_audio.size > audio.size:
+                    g_audio = g_audio[: audio.size]
+                g_active = g_audio[np.abs(g_audio) > 0.003]
+                g_rms = float(np.sqrt(np.mean((g_active if g_active.size >= 160 else g_audio) ** 2)))
+                if g_rms > 1e-4:
+                    g_scale = min(12.0, (target_rms * float(game_ref_gain)) / g_rms)
+                    audio = audio + g_audio * g_scale
+
+        audio = np.tanh(audio * 0.85) / 0.85
+        audio = np.clip(audio, -0.98, 0.98)
 
         out_pcm = (audio * 32767.0).astype(np.int16)
         buf = io.BytesIO()
@@ -742,7 +904,9 @@ def _build_pass2_content(
         "(unless there is unmistakable extreme laughter or viral comedic chaos).\n"
         "2. High scores (7.5-10.0) require visible in-game action (killfeeds, gunfights, clutch, whiff/fail) "
         "or genuine strong webcam reaction + comedic timing.\n"
-        "3. Refine `edit_markers` (`ZOOM_IN_120` / `SFX_BOOM` / `SFX_WHOOSH`) to match visual events, "
+        "3. Also identify `detected_game` (e.g. `\"Valorant\"`, `\"CS2\"`, `\"Just Chatting\"`) and `visible_context` "
+        "(up to 6 visible UI hints like map, site, agents, weapons, score, or killfeed) inside `selected_clips[0]`.\n"
+        "4. Refine `edit_markers` (`ZOOM_IN_120` / `SFX_BOOM` / `SFX_WHOOSH`) to match visual events, "
         "keep ALL `corrected_segments` faithful 1-to-1, and return STRICT JSON ONLY with a single item inside `selected_clips`.\n"
         f"{fb_block}\n"
         "PASS 1 CLIP DRAFT:\n"
@@ -914,6 +1078,14 @@ def _normalize_clip(
     }
     if raw_clip.get("force_include"):
         out_clip["force_include"] = True
+    detected_game = str(raw_clip.get("detected_game") or "").strip()
+    if detected_game:
+        out_clip["detected_game"] = detected_game
+    raw_vis_ctx = raw_clip.get("visible_context")
+    if isinstance(raw_vis_ctx, list):
+        vis_ctx = [str(v).strip() for v in raw_vis_ctx if str(v).strip()][:6]
+        if vis_ctx:
+            out_clip["visible_context"] = vis_ctx
     for meta_key in ("source", "highlight_quote", "quote_reason", "marker_note"):
         if raw_clip.get(meta_key):
             out_clip[meta_key] = str(raw_clip[meta_key]).strip()
@@ -1196,7 +1368,37 @@ def _format_glossary_hint(verify_cfg: dict[str, Any], extra_terms: list[str] | N
         if t and t.lower() not in seen:
             seen.add(t.lower())
             clean_terms.append(t)
-    return ", ".join(clean_terms[:35])
+    return ", ".join(clean_terms[:80])
+
+
+def _format_rel_timestamp(seconds: float) -> str:
+    """Format batch-relative audio seconds cleanly as MM:SS.ss."""
+    sec = max(0.0, float(seconds))
+    mins = int(sec // 60)
+    rem = sec - mins * 60
+    return f"{mins:02d}:{rem:05.2f}"
+
+
+def _group_audio_batches(
+    anchor_segs: list[dict[str, Any]],
+    max_chunk_seconds: float = 20.0,
+) -> list[list[dict[str, Any]]]:
+    """Group consecutive anchor segments into <= max_chunk_seconds time batches."""
+    if not anchor_segs:
+        return []
+    chunk_limit = max(5.0, float(max_chunk_seconds))
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    batch_start = float(anchor_segs[0]["start"])
+    for seg in anchor_segs:
+        if cur and (float(seg["end"]) - batch_start) > chunk_limit:
+            batches.append(cur)
+            cur = []
+            batch_start = float(seg["start"])
+        cur.append(seg)
+    if cur:
+        batches.append(cur)
+    return batches
 
 
 def _select_pass3_keyframes(clip: dict[str, Any], verify_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1284,39 +1486,57 @@ def _build_pass3a_messages(
     verify_cfg: dict[str, Any],
     allow_vision: bool = True,
     audio_wav_b64: str = "",
+    audio_slice_offset: float | None = None,
+    config: dict[str, Any] | None = None,
 ) -> tuple[str, str | list[dict[str, Any]]]:
-    """Build Pass 3a prompt: Audio-native + Thai/English contextual & phonetic repair."""
+    """Build Pass 3a prompt: Audio-first + game-profile Thai/English contextual & phonetic repair."""
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
     noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
-    glossary_hint = _format_glossary_hint(verify_cfg)
+    profile = _resolve_clip_game_profile(clip, config=config)
+    game_sections = _format_game_profile_sections(profile, clip)
+    glossary_hint = _format_glossary_hint(verify_cfg, extra_terms=_extract_game_profile_terms(profile))
     has_audio = bool(audio_wav_b64)
 
     line_rows: list[str] = []
     has_dual_asr = any(bool(s.get("secondary_text")) for s in anchor_segs)
     for s in anchor_segs:
         eff_prob = float(s.get("effective_prob", s["avg_prob"]))
+        is_audio_first = has_audio and (eff_prob < 0.80 or s["low_conf"] or eff_prob < noise_thresh)
+        if has_audio and audio_slice_offset is not None:
+            rel_s = max(0.0, float(s["start"]) - audio_slice_offset)
+            rel_e = max(rel_s + 0.05, float(s["end"]) - audio_slice_offset)
+            ts_span = f"{_format_rel_timestamp(rel_s)}-{_format_rel_timestamp(rel_e)}"
+        else:
+            ts_span = f"{s['start']:.2f}-{s['end']:.2f}"
+
         tags = [f"conf={s['avg_prob']:.2f}"]
         if s["detected_language"]:
             tags.append(f"lang={s['detected_language']}")
-        if eff_prob < noise_thresh:
+        if is_audio_first:
+            tags.append("AUDIO_FIRST (listen fresh; whisper_phonetic_hint only — do NOT copy broken words!)")
+        elif eff_prob < noise_thresh:
             tags.append("NOISE_GUARD")
         elif s["low_conf"]:
             lw = f"[{','.join(s['low_words'])}]" if s["low_words"] else ""
             tags.append(f"LOW_CONF{lw}")
+
         if s.get("secondary_text"):
             sec_conf = (
                 f"{float(s['secondary_avg_prob']):.2f}"
                 if s.get("secondary_avg_prob") is not None
                 else "n/a"
             )
+            p_label = "primary_th_hint" if is_audio_first else "primary_th"
+            s_label = "secondary_bi_hint" if is_audio_first else "secondary_bi"
             row = (
-                f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) "
-                f"primary_th={json.dumps(s['raw_text'], ensure_ascii=False)} | "
-                f"secondary_bi={json.dumps(s['secondary_text'], ensure_ascii=False)} (conf={sec_conf})"
+                f"[{s['id']}] ({ts_span}, {', '.join(tags)}) "
+                f"{p_label}={json.dumps(s['raw_text'], ensure_ascii=False)} | "
+                f"{s_label}={json.dumps(s['secondary_text'], ensure_ascii=False)} (conf={sec_conf})"
             )
         else:
-            row = f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {', '.join(tags)}) raw={json.dumps(s['raw_text'], ensure_ascii=False)}"
-        if s["pass2_text"] and eff_prob >= noise_thresh:
+            r_label = "whisper_phonetic_hint" if is_audio_first else "raw"
+            row = f"[{s['id']}] ({ts_span}, {', '.join(tags)}) {r_label}={json.dumps(s['raw_text'], ensure_ascii=False)}"
+        if s["pass2_text"] and eff_prob >= noise_thresh and not is_audio_first:
             row += f" | pass2_draft={json.dumps(s['pass2_text'], ensure_ascii=False)}"
         line_rows.append(row)
 
@@ -1326,10 +1546,12 @@ def _build_pass3a_messages(
         if isinstance(m, dict) and m.get("note")
     )
     audio_rule = (
-        "0. AUDIO-NATIVE LISTENING: You are hearing the actual normalized clip WAV audio! "
-        "Listen directly to the spoken Thai & English dialogue alongside the Whisper reference lines (`primary_th` / `secondary_bi`). "
-        "Reconstruct exact Thai + English code-switching (e.g., `Valorant`, `TikTok`, `AI`, `Spray Master`, `ACE`, `ซีนคมๆ`, "
-        "`Robux`, `clutch`, `flawless`) directly from what you hear, even when Whisper misheard or flagged LOW_CONF/NOISE_GUARD.\n"
+        "0. LISTEN FIRST (AUDIO-NATIVE + GAME CONTEXT): You are hearing the actual normalized WAV audio "
+        "(mic primary + soft Discord/game reference)! Listen directly to what is spoken at each batch-relative "
+        "`MM:SS.ss-MM:SS.ss` timestamp rather than copying garbled Whisper text (`raw` / `primary_th`). "
+        "For any line tagged `AUDIO_FIRST`, treat Whisper output ONLY as a rough phonetic clue — NEVER anchor on broken words! "
+        "Reconstruct natural, grammatically coherent, meaningful Thai+English dialogue and gaming callouts across adjacent IDs "
+        "(keeping every numbered ID non-empty 1-to-1).\n"
         if has_audio
         else ""
     )
@@ -1350,7 +1572,7 @@ def _build_pass3a_messages(
     )
     sys_msg = (
         "You are a Thai+English gaming & variety livestream subtitle repair specialist (Pass 3a).\n"
-        "Your job is to reconstruct the exact spoken words from the clip without inventing dialogue.\n"
+        "Your job is to reconstruct natural, accurate spoken dialogue from the clip without inventing speech.\n"
         "RULES:\n"
         f"{audio_rule}"
         "1. Repair Thai-phonetic gaming loanwords & Whisper mishearings back to crisp Thai+English gaming slang "
@@ -1364,10 +1586,24 @@ def _build_pass3a_messages(
         f"6. Rewrite `hook_options` (3 punchy Thai gamer hooks, <= {max_hook_chars} chars each; NO 'เมื่อ...', NO 'จังหวะนี้คือที่สุด', NO AI clichés).\n"
         'Return STRICT JSON ONLY: {"repairs": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
     )
+    game_ctx_lines: list[str] = []
+    if game_sections["game_context"]:
+        game_ctx_lines.append(f"Game Context: {game_sections['game_context']}")
+    if game_sections["phonetic_traps"]:
+        game_ctx_lines.append(f"Phonetic Trap Hints: {game_sections['phonetic_traps']}")
+    if has_audio and audio_slice_offset is not None and anchor_segs:
+        b_rel_end = max(0.05, float(anchor_segs[-1]["end"]) - audio_slice_offset + 0.5)
+        game_ctx_lines.append(
+            f"Audio Batch Window: 00:00.00-{_format_rel_timestamp(b_rel_end)} "
+            f"(clip {audio_slice_offset:.2f}s..{float(anchor_segs[-1]['end']) + 0.5:.2f}s)"
+        )
+    game_ctx_block = ("\n".join(game_ctx_lines) + "\n") if game_ctx_lines else ""
+
     user_text = (
         f"Clip: {clip.get('clip_id', 'clip')} | Category: {clip.get('category', '')}\n"
         f"Topic/Caption: {clip.get('caption_and_hashtags', '')}\n"
         f"Visual/Marker Cues: {marker_notes or 'none'}\n"
+        f"{game_ctx_block}"
         f"Glossary Hints: {glossary_hint}\n"
         f"Current Hooks: {json.dumps(clip.get('hook_options', []), ensure_ascii=False)}\n\n"
         "Numbered Dialogue Lines (read full clip flow as context, repair each line 1-to-1):\n"
@@ -1398,12 +1634,15 @@ def _build_pass3b_messages(
     pass3a_hooks: list[str],
     verify_cfg: dict[str, Any],
     audio_grounded: bool = False,
+    config: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Build Pass 3b prompt: strict Thai orthography/particles, English spelling, and Whisper-fidelity audit."""
+    """Build Pass 3b prompt: Semantic coherence + game terminology check (audio-grounded) or Whisper audit."""
     high_thresh = float(verify_cfg.get("high_confidence_threshold", 0.85))
     noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     max_hook_chars = int(verify_cfg.get("max_hook_chars", 26))
-    glossary_hint = _format_glossary_hint(verify_cfg)
+    profile = _resolve_clip_game_profile(clip, config=config)
+    game_sections = _format_game_profile_sections(profile, clip)
+    glossary_hint = _format_glossary_hint(verify_cfg, extra_terms=_extract_game_profile_terms(profile))
 
     rows: list[str] = []
     for s in anchor_segs:
@@ -1417,40 +1656,67 @@ def _build_pass3b_messages(
             conf_tag = "LOW_CONF"
         else:
             conf_tag = "MED_CONF"
-        sec_part = (
-            f" | secondary_bi={json.dumps(s['secondary_text'], ensure_ascii=False)}"
-            if s.get("secondary_text")
-            else ""
+
+        if audio_grounded:
+            # Keep raw Whisper out of Pass 3b when audio-grounded so Pass 3b never regresses to Whisper noise
+            rows.append(
+                f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, {conf_tag}) "
+                f"draft={json.dumps(cand, ensure_ascii=False)}"
+            )
+        else:
+            sec_part = (
+                f" | secondary_bi={json.dumps(s['secondary_text'], ensure_ascii=False)}"
+                if s.get("secondary_text")
+                else ""
+            )
+            rows.append(
+                f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, conf={s['avg_prob']:.2f} {conf_tag}) "
+                f"raw={json.dumps(s['raw_text'], ensure_ascii=False)}{sec_part} | "
+                f"draft={json.dumps(cand, ensure_ascii=False)}"
+            )
+
+    if audio_grounded:
+        role_desc = (
+            "You are a Thai+English gaming subtitle semantic coherence & terminology proofreader (Pass 3b).\n"
+            "Audit every audio-transcribed `draft` line in context:\n"
         )
-        rows.append(
-            f"[{s['id']}] ({s['start']:.2f}-{s['end']:.2f}, conf={s['avg_prob']:.2f} {conf_tag}) "
-            f"raw={json.dumps(s['raw_text'], ensure_ascii=False)}{sec_part} | "
-            f"draft={json.dumps(cand, ensure_ascii=False)}"
+        fidelity_rule = (
+            "3. Semantic Coherence & Game Terminology (NO Whisper Reversion): `draft` was transcribed directly from clip audio. "
+            "Check: does this sound like natural, logical Thai+English gaming conversation? Fix any lingering phonetic traps "
+            "(e.g. เบสแอ->B site/bait, บ่ง->บอม/bomb, ทัช->คลัทช์, กระตอก->TikTok), never invent unrelated dialogue, and never leak text across IDs.\n"
+        )
+    else:
+        role_desc = (
+            "You are a strict Thai+English subtitle proofreader & Whisper-fidelity auditor (Pass 3b).\n"
+            "Audit every `draft` line against `raw` Whisper speech and surrounding clip dialogue:\n"
+        )
+        fidelity_rule = (
+            "3. Anti-Hallucination & NOISE_GUARD: for HIGH_CONF lines, keep faithful to `raw`. For NOISE_GUARD lines (avg_prob < 0.20), "
+            "revert any guessed/invented words back to `raw` unless fixing a tiny obvious typo/casing. Never leak text from an adjacent ID.\n"
         )
 
-    fidelity_rule = (
-        "3. Audio-Grounded Fidelity: `draft` was transcribed directly from the clip audio in Pass 3a. "
-        "Do NOT revert `AUDIO_RESCUED` lines back to garbled Whisper `raw`; only fix Thai spelling/tone marks, "
-        "English casing/gaming terms, and Thai-English spacing. Never leak text from an adjacent ID.\n"
-        if audio_grounded
-        else "3. Anti-Hallucination & NOISE_GUARD: for HIGH_CONF lines, keep faithful to `raw`. For NOISE_GUARD lines (avg_prob < 0.20), "
-        "revert any guessed/invented words back to `raw` unless fixing a tiny obvious typo/casing. Never leak text from an adjacent ID.\n"
-    )
     sys_msg = (
-        "You are a strict Thai+English subtitle proofreader & Whisper-fidelity auditor (Pass 3b).\n"
-        "Audit every `draft` line against `raw` Whisper speech and surrounding clip dialogue:\n"
+        f"{role_desc}"
         "1. Thai Spelling & Spoken Particles: fix Thai spelling/tone marks/vowels and ensure natural spoken particles "
         "(นะ, นะคะ, นะครับ, ครับ, ค่ะ, อ่ะ, เลย, ดิ, ว่ะ) without turning casual speech into stiff textbook Thai.\n"
-        "2. English & Gaming Loanwords: verify English words/gaming terms (Robux, Steam, YouTube, Valorant, TikTok, AI, Spray Master, ACE, bro, clutch, flawless, spike, GG) "
+        "2. English & Gaming Loanwords: verify English words/gaming terms (Robux, Steam, YouTube, Valorant, TikTok, AI, Spray Master, ACE, bro, clutch, flawless, spike, GG, site A/B/C, bait, flank, cover, Vandal, Phantom, Operator) "
         "are spelled & capitalized cleanly with clean spacing between Thai and English words. Never translate English to Thai.\n"
         f"{fidelity_rule}"
         "4. Keep exact 1-to-1 IDs: never drop, merge, or reorder IDs.\n"
         f"5. Audit `hook_options` (3 hooks, <= {max_hook_chars} chars each, zero AI clichés like 'เมื่อ...' or 'จังหวะนี้คือที่สุด').\n"
         'Return STRICT JSON ONLY: {"verified_lines": [{"id": 0, "text": "..."}], "hook_options": ["...", "...", "..."]}.'
     )
+    game_ctx_lines: list[str] = []
+    if game_sections["game_context"]:
+        game_ctx_lines.append(f"Game Context: {game_sections['game_context']}")
+    if game_sections["phonetic_traps"]:
+        game_ctx_lines.append(f"Phonetic Trap Hints: {game_sections['phonetic_traps']}")
+    game_ctx_block = ("\n".join(game_ctx_lines) + "\n") if game_ctx_lines else ""
+
     user_text = (
         f"Clip: {clip.get('clip_id', 'clip')} | Category: {clip.get('category', '')}\n"
         f"Topic/Caption: {clip.get('caption_and_hashtags', '')}\n"
+        f"{game_ctx_block}"
         f"Glossary: {glossary_hint}\n"
         f"Draft Hooks: {json.dumps(pass3a_hooks, ensure_ascii=False)}\n\n"
         "Lines to audit:\n" + "\n".join(rows)
@@ -1483,8 +1749,10 @@ def _verify_single_clip_subtitles(
     logger: logging.Logger | None = None,
     fallback_factories: list[Any] | None = None,
     mic_wav_path: Path | None = None,
+    game_wav_path: Path | None = None,
+    config: dict[str, Any] | None = None,
 ) -> tuple[Any, bool]:
-    """Run Pass 3a + Pass 3b subtitle verification on a single clip with strict timestamp/line lock."""
+    """Run chunked Audio-First Pass 3a + Pass 3b subtitle verification on a single clip."""
     low_thresh = float(verify_cfg.get("low_confidence_threshold", 0.60))
     noise_thresh = float(verify_cfg.get("noise_guard_threshold", 0.20))
     max_ratio = float(verify_cfg.get("max_length_expansion_ratio", 2.5))
@@ -1492,6 +1760,9 @@ def _verify_single_clip_subtitles(
     two_step = bool(verify_cfg.get("two_step", True))
     temp_3a = float(verify_cfg.get("pass3a_temperature", 0.15))
     temp_3b = float(verify_cfg.get("pass3b_temperature", 0.05))
+    audio_chunk_seconds = max(5.0, float(verify_cfg.get("audio_chunk_seconds", 20.0)))
+    include_game_ref = bool(verify_cfg.get("include_game_reference_audio", True))
+    game_ref_gain = float(verify_cfg.get("game_reference_audio_gain", 0.25))
 
     anchor_segs = _build_clip_anchor_segments(clip, transcript_segments, low_thresh=low_thresh)
     if not anchor_segs:
@@ -1504,19 +1775,18 @@ def _verify_single_clip_subtitles(
     pass3a_map: dict[int, str] = {}
     working_hooks = list(clip.get("hook_options") or [])
 
-    clip_audio_b64 = ""
-    if bool(getattr(active_llm, "supports_audio", False)) and mic_wav_path is not None:
-        clip_audio_b64 = _slice_clip_wav_base64(
-            mic_wav_path,
-            float(clip["start_time"]),
-            float(clip["end_time"]),
-        )
+    has_mic_wav = mic_wav_path is not None and Path(mic_wav_path).exists()
+    effective_game_wav = (
+        Path(game_wav_path)
+        if (include_game_ref and game_wav_path is not None and Path(game_wav_path).exists())
+        else None
+    )
 
-    def _invoke_with_fallback(build_fn: Any, temp: float) -> dict[str, Any]:
+    def _invoke_with_fallback(build_fn: Any, temp: float, has_batch_audio: bool) -> dict[str, Any]:
         nonlocal active_llm, used_ollama, primary_auth_failed
         while True:
             allow_vis = bool(getattr(active_llm, "supports_vision", True))
-            allow_aud = bool(getattr(active_llm, "supports_audio", False)) and bool(clip_audio_b64)
+            allow_aud = bool(getattr(active_llm, "supports_audio", False)) and has_batch_audio
             sys_msg, usr_msg = build_fn(allow_vis, allow_aud)
             try:
                 return _call_chat_json(active_llm, sys_msg, usr_msg, temperature=temp)
@@ -1538,32 +1808,66 @@ def _verify_single_clip_subtitles(
                     continue
                 raise
 
-    # Pass 3a: Audio-native (if Gemini+WAV) or contextual & phonetic repair
+    # Pass 3a: Chunked Audio-first (<= audio_chunk_seconds when Gemini+WAV) or single-call text repair
+    if bool(getattr(active_llm, "supports_audio", False)) and has_mic_wav:
+        pass3a_batches = _group_audio_batches(anchor_segs, max_chunk_seconds=audio_chunk_seconds)
+    else:
+        pass3a_batches = [anchor_segs]
+
     used_audio_in_3a = False
-    try:
-        def _build_3a(allow_vis: bool, allow_aud: bool) -> tuple[str, str | list[dict[str, Any]]]:
-            nonlocal used_audio_in_3a
-            used_audio_in_3a = allow_aud
-            return _build_pass3a_messages(
-                clip,
-                anchor_segs,
-                verify_cfg,
-                allow_vision=allow_vis,
-                audio_wav_b64=clip_audio_b64 if allow_aud else "",
+    collected_hooks: list[str] = []
+    for batch_idx, batch_segs in enumerate(pass3a_batches):
+        batch_audio_b64 = ""
+        slice_start: float | None = None
+        if bool(getattr(active_llm, "supports_audio", False)) and has_mic_wav:
+            slice_start = max(0.0, float(batch_segs[0]["start"]) - 0.5)
+            slice_end = float(batch_segs[-1]["end"]) + 0.5
+            batch_audio_b64 = _slice_clip_wav_base64(
+                mic_wav_path,
+                slice_start,
+                slice_end,
+                game_wav_path=effective_game_wav,
+                game_ref_gain=game_ref_gain,
             )
 
-        resp_3a = _invoke_with_fallback(_build_3a, temp_3a)
-        passes_run.append("3a")
-        pass3a_map = _parse_line_map(resp_3a, ("repairs", "verified_lines", "lines"))
-        hooks_3a = [str(h).strip() for h in (resp_3a.get("hook_options") or []) if str(h).strip()]
-        if hooks_3a:
-            working_hooks = hooks_3a
-    except Exception as exc:
-        used_audio_in_3a = False
-        if logger:
-            logger.warning("Pass 3a failed for %s (%s); keeping prior lines.", clip.get("clip_id"), exc)
+        batch_used_audio = False
+        try:
+            def _build_3a(allow_vis: bool, allow_aud: bool) -> tuple[str, str | list[dict[str, Any]]]:
+                nonlocal batch_used_audio
+                batch_used_audio = allow_aud
+                return _build_pass3a_messages(
+                    clip,
+                    batch_segs,
+                    verify_cfg,
+                    allow_vision=allow_vis,
+                    audio_wav_b64=batch_audio_b64 if allow_aud else "",
+                    audio_slice_offset=slice_start if allow_aud else None,
+                    config=config,
+                )
 
-    # Validate Pass 3a candidates against raw text before feeding Pass 3b
+            resp_3a = _invoke_with_fallback(_build_3a, temp_3a, bool(batch_audio_b64))
+            if "3a" not in passes_run:
+                passes_run.append("3a")
+            if batch_used_audio:
+                used_audio_in_3a = True
+            pass3a_map.update(_parse_line_map(resp_3a, ("repairs", "verified_lines", "lines")))
+            hooks_3a = [str(h).strip() for h in (resp_3a.get("hook_options") or []) if str(h).strip()]
+            collected_hooks.extend(hooks_3a)
+        except Exception as exc:
+            if logger:
+                logger.warning(
+                    "Pass 3a batch %d/%d failed for %s (%s); keeping prior lines.",
+                    batch_idx + 1,
+                    len(pass3a_batches),
+                    clip.get("clip_id"),
+                    exc,
+                )
+
+    if collected_hooks:
+        working_hooks = collected_hooks
+
+    # Validate Pass 3a candidates before feeding Pass 3b (allow >= 3.0 expansion when audio-grounded)
+    effective_max_ratio = max(max_ratio, 3.0) if used_audio_in_3a else max_ratio
     stage_a_texts: dict[int, str] = {}
     for s in anchor_segs:
         eff_prob = float(s.get("effective_prob", s["avg_prob"]))
@@ -1575,20 +1879,32 @@ def _verify_single_clip_subtitles(
         )
         cand = _normalize_subtitle_text(pass3a_map.get(s["id"], baseline))
         if not _is_valid_pass3_candidate(
-            s["raw_text"], cand, eff_prob, max_ratio, noise_thresh, allow_audio_rescue=used_audio_in_3a
+            s["raw_text"],
+            cand,
+            eff_prob,
+            effective_max_ratio,
+            noise_thresh,
+            allow_audio_rescue=used_audio_in_3a,
         ):
             cand = _normalize_subtitle_text(baseline) or raw_norm
         stage_a_texts[s["id"]] = cand
 
-    # Pass 3b: Strict Thai+English orthography, particle & Whisper-fidelity audit
+    # Pass 3b: Semantic coherence + game terminology (audio-grounded) or Whisper-fidelity audit
     pass3b_map: dict[int, str] = {}
     if two_step and passes_run:
         try:
             resp_3b = _invoke_with_fallback(
                 lambda _allow_vis, _allow_aud: _build_pass3b_messages(
-                    clip, anchor_segs, stage_a_texts, working_hooks, verify_cfg, audio_grounded=used_audio_in_3a
+                    clip,
+                    anchor_segs,
+                    stage_a_texts,
+                    working_hooks,
+                    verify_cfg,
+                    audio_grounded=used_audio_in_3a,
+                    config=config,
                 ),
                 temp_3b,
+                False,
             )
             passes_run.append("3b")
             pass3b_map = _parse_line_map(resp_3b, ("verified_lines", "repairs", "lines"))
@@ -1609,7 +1925,12 @@ def _verify_single_clip_subtitles(
         if s["id"] in pass3b_map:
             cand_b = _normalize_subtitle_text(pass3b_map[s["id"]])
             if _is_valid_pass3_candidate(
-                s["raw_text"], cand_b, eff_prob, max_ratio, noise_thresh, allow_audio_rescue=used_audio_in_3a
+                s["raw_text"],
+                cand_b,
+                eff_prob,
+                effective_max_ratio,
+                noise_thresh,
+                allow_audio_rescue=used_audio_in_3a,
             ):
                 chosen = cand_b
         if chosen != raw_norm:
@@ -1760,6 +2081,7 @@ def verify_and_proofread_subtitles(
     run_dir: Path | None = None,
     logger: logging.Logger | None = None,
     mic_wav_path: Path | None = None,
+    game_wav_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Run dedicated two-step Pass 3a+3b Thai/English subtitle verification & proofreading."""
     if not clips:
@@ -1795,6 +2117,8 @@ def verify_and_proofread_subtitles(
 
     resolved_wav = Path(mic_wav_path) if mic_wav_path is not None else None
     has_wav = resolved_wav is not None and resolved_wav.exists()
+    resolved_game_wav = Path(game_wav_path) if game_wav_path is not None else None
+    has_game_wav = resolved_game_wav is not None and resolved_game_wav.exists()
     fallback_factories: list[Any] = []
 
     if client is not None:
@@ -1859,6 +2183,8 @@ def verify_and_proofread_subtitles(
                 logger=logger,
                 fallback_factories=clip_fallbacks,
                 mic_wav_path=resolved_wav if has_wav else None,
+                game_wav_path=resolved_game_wav if has_game_wav else None,
+                config=config,
             )
             if (clip.get("subtitle_verification") or {}).pop("primary_auth_failed", False):
                 primary_auth_disabled = True
@@ -1883,6 +2209,7 @@ def refine_curated_clips_transcripts(
     run_dir: Path | None = None,
     logger: logging.Logger | None = None,
     mic_wav_path: Path | None = None,
+    game_wav_path: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Backward-compatible entrypoint delegating to two-step `verify_and_proofread_subtitles`."""
     return verify_and_proofread_subtitles(
@@ -1893,6 +2220,7 @@ def refine_curated_clips_transcripts(
         run_dir=run_dir,
         logger=logger,
         mic_wav_path=mic_wav_path,
+        game_wav_path=game_wav_path,
     )
 
 
@@ -2204,9 +2532,15 @@ def _propagate_candidate_metadata(
 
 
 def _copy_clip_metadata(src: dict[str, Any], dst: dict[str, Any]) -> None:
-    """Preserve force_include and provenance metadata across Pass 1 -> Pass 2 normalization."""
+    """Preserve force_include, game/UI context, and provenance metadata across Pass 1 -> Pass 2 normalization."""
     if src.get("force_include"):
         dst["force_include"] = True
+    if not dst.get("detected_game") and src.get("detected_game"):
+        dst["detected_game"] = str(src["detected_game"]).strip()
+    if not dst.get("visible_context") and isinstance(src.get("visible_context"), list):
+        vis_ctx = [str(v).strip() for v in src["visible_context"] if str(v).strip()][:6]
+        if vis_ctx:
+            dst["visible_context"] = vis_ctx
     for key in ("source", "highlight_quote", "quote_reason", "marker_note"):
         if not dst.get(key) and src.get(key):
             dst[key] = str(src[key]).strip()
@@ -2442,6 +2776,7 @@ def main() -> None:
     step1_data = mine_quote_candidates(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
     step2_out = run_step2(config=cfg, step1_data=step1_data, run_dir=run_dir, logger=logger)
     mic_wav_str = step1_data.get("mic_wav_path")
+    game_wav_str = step1_data.get("game_wav_path")
     verify_and_proofread_subtitles(
         config=cfg,
         clips=step2_out.get("selected_clips") or [],
@@ -2449,6 +2784,7 @@ def main() -> None:
         run_dir=run_dir,
         logger=logger,
         mic_wav_path=Path(mic_wav_str) if mic_wav_str else None,
+        game_wav_path=Path(game_wav_str) if (game_wav_str and Path(game_wav_str).exists()) else None,
     )
 
 

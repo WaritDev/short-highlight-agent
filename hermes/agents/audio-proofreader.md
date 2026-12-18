@@ -8,8 +8,9 @@ module: step2_llm_curator.py
 
 ## Responsibilities
 1. **Primary Audio-Native Verification (`GeminiAudioClient`, `gemini-2.5-flash`)**:
-   - When `gemini.enabled`, `gemini.use_for_pass3_audio`, `GEMINI_API_KEY`, and `mic_wav_path` are available, slice normalized clip audio (`[start_time, end_time]`) to inline WAV (`audio/wav`) alongside optional keyframes and Dual-ASR (`primary_th` + `secondary_bi`) text anchors.
-   - Listen directly to the raw audio to reconstruct verbatim mixed Thai + English gaming dialogue (`Valorant`, `TikTok`, `AI`, `Spray Master`, `ACE`, `ซีนคมๆ`, Thai particles `นะ/คะ/ครับ/อ่ะ/เลย`) while keeping 1-to-1 numbered line IDs and zero timestamp drift.
+   - Load dynamic game context from `prompts/game_profiles/<game_id>.yaml` (defaulting via `streamer.default_game`, e.g. `prompts/game_profiles/valorant.yaml`, when `detected_game` is active gameplay) to supply tactical callouts, agents, weapons, and phonetic trap hints.
+   - Split long clips into consecutive **<= 20s audio batches** (`audio_chunk_seconds: 20.0`) with batch-relative audio timestamps, softly mixing Track 3 `game_wav_path` reference audio (`include_game_reference_audio: true`, `~0.25` gain) underneath `-18 dBFS` Mic so Gemini hears Discord teammate callouts and game cues alongside optional keyframes.
+   - Listen first to raw audio (`AUDIO_FIRST` on low-confidence lines, eliminating Whisper anchor bias) to reconstruct natural, grammatically coherent mixed Thai + English gaming dialogue (`site A/B/C`, `bait`, `flank`, `clutch`, `ace`, `Valorant`, `TikTok`, Thai particles `นะ/คะ/ครับ/อ่ะ/เลย`) while keeping 1-to-1 numbered line IDs and zero timestamp drift.
    - Uses `0` bytes of local GPU VRAM.
 2. **Automatic Fallback Chain**:
    - If `GEMINI_API_KEY` is absent or any Gemini request fails -> fall back cleanly to `DeepSeekTextClient` (`deepseek-chat`, text-only Dual-ASR fusion of Thonburian Thai phrasing + `large-v3` English terms).

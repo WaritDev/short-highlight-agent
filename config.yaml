@@ -101,7 +101,9 @@ ollama:
     high_confidence_threshold: 0.85
     noise_guard_threshold: 0.20
     max_hook_chars: 26
-    max_length_expansion_ratio: 2.5
+    max_length_expansion_ratio: 3.2
+    audio_chunk_seconds: 20.0
+    include_game_reference_audio: true
     custom_glossary:
       - "Valorant"
       - "Robux"
@@ -111,6 +113,20 @@ ollama:
       - "Discord"
       - "OBS"
       - "AI"
+      - "site A"
+      - "site B"
+      - "site C"
+      - "bait"
+      - "flank"
+      - "cover"
+      - "clutch"
+      - "ace"
+      - "mid"
+      - "heaven"
+      - "CT"
+      - "Vandal"
+      - "Phantom"
+      - "Operator"
       - "โรบัค (Robux)"
       - "แวลอแรนต์ (Valorant)"
       - "ฟลอว์เลส (flawless)"
@@ -149,6 +165,10 @@ gemini:
   api_key: ""
   timeout_seconds: 90
   temperature: 0.1
+
+streamer:
+  default_game: "valorant"
+  game_profiles_dir: "prompts/game_profiles"
 
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)

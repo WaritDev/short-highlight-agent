@@ -556,6 +556,7 @@ def run_pipeline(
     #    with Dual-ASR Whisper and unload Whisper before any local LLM reloads.
     # 2) Run Pass 3a+3b Thai+English subtitle proofreading (Gemini 2.5 Flash Audio -> DeepSeek -> Ollama).
     mic_wav_str = step1_data.get("mic_wav_path")
+    game_wav_str = step1_data.get("game_wav_path")
     selected_clips = step2_data.get("selected_clips") or []
     if selected_clips:
         whisper_cfg = config.get("whisper", {})
@@ -567,10 +568,31 @@ def run_pipeline(
             try:
                 verify_cfg = (config.get("ollama") or {}).get("subtitle_verification") or {}
                 meta_skip = {"obs", "ai", "tiktok", "youtube", "twitch", "discord", "steam"}
-                context_terms = [
-                    t for t in (list(verify_cfg.get("custom_glossary") or []) + load_personal_glossary(data_root))
-                    if str(t).strip().lower() not in meta_skip
-                ]
+                game_terms: list[str] = []
+                streamer_cfg = config.get("streamer") or {}
+                default_game = str(streamer_cfg.get("default_game", "valorant")).strip().lower()
+                profiles_dir = Path(streamer_cfg.get("game_profiles_dir", "prompts/game_profiles"))
+                if not profiles_dir.is_absolute():
+                    profiles_dir = Path(__file__).resolve().parent / profiles_dir
+                profile_file = profiles_dir / f"{default_game}.yaml"
+                if default_game and profile_file.is_file():
+                    try:
+                        import yaml  # type: ignore
+
+                        prof = yaml.safe_load(profile_file.read_text(encoding="utf-8")) or {}
+                        for key in ("callouts_and_tactics", "mechanics_and_weapons", "agents"):
+                            game_terms.extend(str(x) for x in (prof.get(key) or [])[:12])
+                    except Exception:
+                        pass
+                raw_terms = list(verify_cfg.get("custom_glossary") or []) + game_terms + load_personal_glossary(data_root)
+                context_terms: list[str] = []
+                seen_terms: set[str] = set()
+                for t in raw_terms:
+                    cleaned_t = str(t).strip()
+                    low_t = cleaned_t.lower()
+                    if cleaned_t and low_t not in meta_skip and low_t not in seen_terms:
+                        seen_terms.add(low_t)
+                        context_terms.append(cleaned_t)
                 refined_segs = retranscribe_clip_windows(
                     wav_path=Path(mic_wav_str),
                     clips=selected_clips,
@@ -602,6 +624,7 @@ def run_pipeline(
             clips=selected_clips,
             transcript_segments=step1_data.get("transcript_segments") or [],
             mic_wav_path=Path(mic_wav_str) if (mic_wav_str and Path(mic_wav_str).exists()) else None,
+            game_wav_path=Path(game_wav_str) if (game_wav_str and Path(game_wav_str).exists()) else None,
             run_dir=run_dir,
             logger=logger,
         )
