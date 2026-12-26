@@ -170,6 +170,13 @@ streamer:
   default_game: "valorant"
   game_profiles_dir: "prompts/game_profiles"
 
+subtitles:
+  mode: "human_in_loop"
+  skip_precision_asr_in_draft: true
+  skip_pass3_in_draft: true
+  aligner_backend: "auto"
+  reply_prefix_optional: true
+
 obs_layout:
   # Source stream dimensions (used to calculate DaVinci Resolve FCPXML transforms & FFmpeg crops)
   source_width: 1920
@@ -274,6 +281,25 @@ render:
   sfx_volume: 0.55
   # Optional fallback to libx264 if NVENC is unavailable
   allow_cpu_fallback: false
+  vfx:
+    profile: "prx_glitch"
+    rgb_glitch_enabled: true
+    rgb_glitch_shift_px: 10
+    impact_shake_enabled: true
+    impact_shake_px: 14
+    flash_cut_enabled: true
+    flash_strength: 0.14
+    speed_ramp_enabled: true
+    speed_ramp_slow_factor: 0.65
+    neon_divider_enabled: true
+  remotion:
+    enabled: true
+    project_dir: "./remotion"
+    composition_id: "EsportsGlitchOverlay"
+    fps: 60
+    codec: "prores"
+    timeout_seconds: 180
+    fallback_to_ffmpeg: true
 
 telegram:
   enabled: true

@@ -14,6 +14,7 @@ import argparse
 import contextlib
 import datetime as dt
 import html
+import inspect
 import json
 import logging
 import os
@@ -25,9 +26,11 @@ from typing import Any, Callable
 
 from feedback_memory import (
     build_clip_feedback_markup,
+    collect_subtitle_requests_from_telegram,
     load_personal_glossary,
     record_delivered_clip,
     sync_telegram_feedback,
+    update_subtitle_job_status,
 )
 from pipeline_utils import (
     format_hms,
@@ -46,8 +49,14 @@ from step1_audio_transcribe import (
 )
 import step2_llm_curator
 from step2_llm_curator import run_step2, verify_and_proofread_subtitles
-from step3_resolve_exporter import run_step3
+from step3_resolve_exporter import (
+    rebuild_subtitles_from_human_script,
+    run_step3,
+    update_clip_package_metadata,
+)
+import step4_preview_render
 from step4_preview_render import run_step4
+from subtitle_aligner import align_human_script, extract_clip_timeline_wav
 
 
 def _chunk_text(text: str, limit: int = 3900) -> list[str]:
@@ -69,17 +78,30 @@ def _chunk_text(text: str, limit: int = 3900) -> list[str]:
 def build_telegram_report_html(
     media_info: dict[str, Any],
     clips: list[dict[str, Any]],
+    is_clean_draft: bool = False,
 ) -> str:
     """Format an HTML-safe Telegram morning report for the streamer."""
     src_name = html.escape(str(media_info.get("filename", "stream")))
     dur_str = format_hms(float(media_info.get("duration", 0.0)))
+    draft_mode = is_clean_draft or any(
+        bool(c.get("is_clean_draft")) or (c.get("subtitles_burned") is False) for c in clips
+    )
 
+    header = (
+        "<b>🎬 Viral Stream Highlights Ready! [DRAFT - ไม่มีซับ]</b>"
+        if draft_mode
+        else "<b>🎬 Viral Stream Highlights Ready!</b>"
+    )
     lines = [
-        "<b>🎬 Viral Stream Highlights Ready!</b>",
+        header,
         f"<b>Source:</b> <code>{src_name}</code> ({dur_str})",
         f"<b>Approved Clips:</b> {len(clips)}",
-        "",
     ]
+    if draft_mode:
+        lines.append(
+            "<i>✍️ Reply ใต้คลิปที่เลือกพร้อมพิมพ์บทพูดจริง เพื่อจัดจังหวะและใส่ซับ 100%</i>"
+        )
+    lines.append("")
 
     for clip in clips:
         cid = html.escape(str(clip.get("clip_id", "clip")))
@@ -139,6 +161,7 @@ def send_telegram_delivery(
     run_id: str = "",
     data_root: Path | None = None,
     logger: logging.Logger | None = None,
+    is_clean_draft: bool = False,
 ) -> bool:
     """Send the morning summary report and rendered 9:16 MP4 previews to Telegram."""
     if not bool(telegram_cfg.get("enabled", True)):
@@ -156,7 +179,7 @@ def send_telegram_delivery(
     import requests  # type: ignore
 
     api_base = f"https://api.telegram.org/bot{bot_token}"
-    report_html = build_telegram_report_html(media_info, clips)
+    report_html = build_telegram_report_html(media_info, clips, is_clean_draft=is_clean_draft)
 
     with _force_ipv4_for_telegram():
         for chunk in _chunk_text(report_html):
@@ -174,12 +197,18 @@ def send_telegram_delivery(
 
         max_upload_mb = float(telegram_cfg.get("max_upload_mb", 48.0))
         for clip in clips:
-            mp4_str = clip.get("mp4_path")
+            mp4_str = clip.get("mp4_path") or clip.get("clean_mp4_path")
             if not mp4_str:
                 continue
             mp4_path = Path(mp4_str)
             if not mp4_path.exists():
                 continue
+
+            clip_is_draft = bool(
+                is_clean_draft
+                or clip.get("is_clean_draft")
+                or (clip.get("subtitles_burned") is False)
+            )
 
             size_mb = mp4_path.stat().st_size / (1024 * 1024)
             if size_mb > max_upload_mb:
@@ -199,7 +228,14 @@ def send_telegram_delivery(
             video_height = int(resolve_cfg.get("height", 1920))
             clip_duration = max(1, int(round(float(clip.get("duration", 0)))))
             hook_preview = (clip.get("hook_options") or [""])[0]
-            caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
+            if clip_is_draft:
+                caption = (
+                    f"[DRAFT - ไม่มีซับ] {clip['clip_id']} (Score {clip['viral_score']}/10)\n"
+                    f"{hook_preview}\n"
+                    "✍️ Reply ใต้คลิปที่เลือกพร้อมพิมพ์บทพูดจริง เพื่อจัดจังหวะและใส่ซับ 100%"
+                )[:1000]
+            else:
+                caption = f"{clip['clip_id']} (Score {clip['viral_score']}/10)\n{hook_preview}"[:1000]
             video_data: dict[str, Any] = {
                 "chat_id": chat_id,
                 "caption": caption,
@@ -209,7 +245,11 @@ def send_telegram_delivery(
                 "supports_streaming": "true",
             }
             if run_id:
-                video_data["reply_markup"] = build_clip_feedback_markup(run_id, str(clip.get("clip_id", "clip_01")))
+                video_data["reply_markup"] = build_clip_feedback_markup(
+                    run_id,
+                    str(clip.get("clip_id", "clip_01")),
+                    is_clean_draft=clip_is_draft,
+                )
             sent_msg_id: int | None = None
             for attempt in range(3):
                 try:
@@ -245,6 +285,10 @@ def send_telegram_delivery(
                         run_id=run_id,
                         clip=clip,
                         telegram_message_id=sent_msg_id,
+                        package_dir=clip.get("package_dir"),
+                        clean_mp4_path=clip.get("clean_mp4_path") or (str(mp4_path.resolve()) if clip_is_draft else ""),
+                        mic_wav_path=clip.get("mic_wav_path"),
+                        is_clean_draft=clip_is_draft,
                     )
                 except Exception:
                     pass
@@ -254,10 +298,79 @@ def send_telegram_delivery(
     return True
 
 
+def send_final_subtitled_video_to_telegram(
+    telegram_cfg: dict[str, Any],
+    output_mp4: Path,
+    clip_id: str,
+    resolve_cfg: dict[str, Any] | None = None,
+    duration: float = 0.0,
+    reply_to_message_id: int | None = None,
+    logger: logging.Logger | None = None,
+) -> bool:
+    """Send a Phase 2 final subtitled MP4 back to Telegram (as a reply when reply_to_message_id is set)."""
+    if not bool(telegram_cfg.get("enabled", True)):
+        return False
+    bot_token = str(telegram_cfg.get("bot_token", "")).strip()
+    chat_id = str(telegram_cfg.get("chat_id", "")).strip()
+    if not bot_token or not chat_id or bot_token == "your_telegram_bot_token_here":
+        if logger:
+            logger.warning("Telegram credentials missing; skipping final video upload.")
+        return False
+    if not output_mp4.is_file():
+        return False
+
+    import requests  # type: ignore
+
+    api_base = f"https://api.telegram.org/bot{bot_token}"
+    max_upload_mb = float(telegram_cfg.get("max_upload_mb", 48.0))
+    size_mb = output_mp4.stat().st_size / (1024 * 1024)
+    resolve_cfg = resolve_cfg or {}
+
+    with _force_ipv4_for_telegram():
+        if size_mb > max_upload_mb:
+            payload: dict[str, Any] = {
+                "chat_id": chat_id,
+                "text": (
+                    f"✅ {clip_id} ซับ 100% เสร็จแล้ว ({size_mb:.1f} MB เกินลิมิต Telegram)\n"
+                    f"ไฟล์อยู่ที่: {wsl_to_windows_path(str(output_mp4))}"
+                ),
+            }
+            if reply_to_message_id is not None:
+                payload["reply_to_message_id"] = reply_to_message_id
+            requests.post(f"{api_base}/sendMessage", json=payload, timeout=30).raise_for_status()
+            return True
+
+        video_data: dict[str, Any] = {
+            "chat_id": chat_id,
+            "caption": f"✅ {clip_id} ใส่ซับ 100% เรียบร้อยพร้อมลงแล้วครับ 🎬",
+            "width": int(resolve_cfg.get("width", 1080)),
+            "height": int(resolve_cfg.get("height", 1920)),
+            "duration": max(1, int(round(duration))) if duration > 0 else 1,
+            "supports_streaming": "true",
+        }
+        if reply_to_message_id is not None:
+            video_data["reply_to_message_id"] = reply_to_message_id
+
+        with output_mp4.open("rb") as fh:
+            resp = requests.post(
+                f"{api_base}/sendVideo",
+                data=video_data,
+                files={"video": (output_mp4.name, fh, "video/mp4")},
+                headers={"Connection": "close"},
+                timeout=120,
+            )
+            resp.raise_for_status()
+    if logger:
+        logger.info("Sent final subtitled MP4 for %s to Telegram (%s).", clip_id, output_mp4.name)
+    return True
+
+
 _PROTECTED_STORAGE_NAMES = {
     "processed_history.json",
     "delivered_clips.jsonl",
     "feedback_memory.jsonl",
+    "feedback_state.json",
+    "pending_subtitles.jsonl",
     "personal_glossary.json",
     "logs",
 }
@@ -462,6 +575,286 @@ def enforce_storage_hygiene(
     return deleted
 
 
+def _call_run_step4(
+    config: dict[str, Any],
+    step3_data: dict[str, Any],
+    run_dir: Path,
+    logger: logging.Logger | None,
+    burn_subtitles: bool,
+    output_suffix: str,
+) -> dict[str, Any]:
+    """Invoke run_step4 cleanly, passing burn_subtitles & output_suffix when supported."""
+    kwargs: dict[str, Any] = {
+        "config": config,
+        "step3_data": step3_data,
+        "run_dir": run_dir,
+        "logger": logger,
+    }
+    if not burn_subtitles or output_suffix:
+        try:
+            sig = inspect.signature(run_step4)
+            params = sig.parameters
+            accepts_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_kw or "burn_subtitles" in params:
+                kwargs["burn_subtitles"] = burn_subtitles
+            if accepts_kw or "output_suffix" in params:
+                kwargs["output_suffix"] = output_suffix
+        except (TypeError, ValueError):
+            kwargs["burn_subtitles"] = burn_subtitles
+            kwargs["output_suffix"] = output_suffix
+    return run_step4(**kwargs)
+
+
+def _find_package_dir_for_clip(resolve_imports_dir: Path, clip_id: str) -> Path | None:
+    """Locate the most recent Resolve package directory matching `clip_id`."""
+    if not resolve_imports_dir.is_dir():
+        return None
+    target = str(clip_id).strip().lower()
+    candidates = [
+        p
+        for p in resolve_imports_dir.iterdir()
+        if p.is_dir() and (p / "clip_package.json").is_file() and p.name.lower().endswith(f"_{target}")
+    ]
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def apply_human_subtitles_to_package(
+    package_dir: Path,
+    script_text: str,
+    config: dict[str, Any],
+    clean_mp4_path: Path | None = None,
+    mic_wav_path: Path | None = None,
+    output_mp4_path: Path | None = None,
+    hook_text: str = "",
+    logger: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Phase 2 core worker: align human script -> rebuild ASS/SRT/Remotion JSON -> burn on clean master."""
+    pkg_dir = Path(package_dir)
+    pkg_json_path = pkg_dir / "clip_package.json"
+    if not pkg_json_path.is_file():
+        raise FileNotFoundError(f"clip_package.json not found in {pkg_dir}")
+
+    pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    package_name = str(pkg_meta.get("package_name") or pkg_dir.name)
+    clip_id = str((pkg_meta.get("clip") or {}).get("clip_id") or package_name)
+    timeline_plan = pkg_meta.get("timeline_plan") or {}
+    total_duration = float(timeline_plan.get("total_duration", 0.0))
+    timeline_segments = timeline_plan.get("timeline_segments") or []
+
+    resolved_paths = config.get("resolved_paths") or {}
+    output_shorts_dir = Path(resolved_paths.get("output_shorts_dir") or pkg_dir)
+    output_shorts_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Resolve clip-synced mic WAV for forced alignment
+    clip_mic_wav = pkg_dir / "clip_mic.wav"
+    audio_for_align: Path | None = clip_mic_wav if clip_mic_wav.is_file() else None
+    src_mic_candidate = mic_wav_path or (Path(pkg_meta["mic_wav_path"]) if pkg_meta.get("mic_wav_path") else None)
+    if audio_for_align is None and src_mic_candidate is not None and src_mic_candidate.is_file():
+        extracted = extract_clip_timeline_wav(
+            mic_wav_path=src_mic_candidate,
+            timeline_segments=timeline_segments,
+            output_wav=clip_mic_wav,
+            total_duration=total_duration,
+        )
+        audio_for_align = extracted or src_mic_candidate
+
+    # 2. Forced alignment (100% verbatim human script)
+    sub_cfg = config.get("subtitles") or {}
+    aligner_backend = str(sub_cfg.get("aligner_backend", "auto"))
+    aligned_segments = align_human_script(
+        script_text=script_text,
+        audio_path=audio_for_align,
+        total_duration=total_duration,
+        timeline_segments=timeline_segments,
+        backend=aligner_backend,
+        logger=logger,
+    )
+
+    # 3. Rebuild subtitles.srt, subtitles.ass, preview_burn.ass, and remotion_captions.json
+    rebuilt = rebuild_subtitles_from_human_script(
+        package_dir=pkg_dir,
+        aligned_segments=aligned_segments,
+        config=config,
+        hook_text=hook_text,
+    )
+
+    # 4. Resolve clean master MP4 and final output MP4
+    resolved_clean: Path | None = None
+    for cand in (
+        clean_mp4_path,
+        Path(pkg_meta["clean_mp4_path"]) if pkg_meta.get("clean_mp4_path") else None,
+        output_shorts_dir / f"{package_name}_clean.mp4",
+        output_shorts_dir / f"{package_name}.mp4",
+    ):
+        if cand is not None and cand.is_file():
+            resolved_clean = cand.resolve()
+            break
+    if resolved_clean is None:
+        raise FileNotFoundError(
+            f"Clean master MP4 not found for {package_name} (checked clip_package.json and {output_shorts_dir})"
+        )
+
+    if output_mp4_path is not None:
+        final_mp4 = Path(output_mp4_path)
+    elif resolved_clean.stem.endswith("_clean"):
+        final_mp4 = resolved_clean.with_name(f"{resolved_clean.stem[:-6]}.mp4")
+    else:
+        final_mp4 = output_shorts_dir / f"{package_name}_final.mp4"
+
+    fonts_dir_val = resolved_paths.get("fonts_dir")
+    fonts_dir = Path(fonts_dir_val) if fonts_dir_val and Path(fonts_dir_val).is_dir() else None
+
+    burn_fn = getattr(step4_preview_render, "burn_subtitles_on_clean_master", None)
+    if burn_fn is None:
+        raise RuntimeError("step4_preview_render.burn_subtitles_on_clean_master is not available")
+
+    rendered_mp4 = burn_fn(
+        clean_mp4=resolved_clean,
+        ass_path=rebuilt["burn_ass_path"],
+        output_mp4=final_mp4,
+        config=config,
+        fonts_dir=fonts_dir,
+        remotion_caption_json=rebuilt["remotion_caption_json"],
+        logger=logger,
+    )
+    rendered_path = Path(rendered_mp4) if rendered_mp4 is not None else final_mp4
+
+    update_clip_package_metadata(
+        pkg_dir,
+        {
+            "clean_mp4_path": str(resolved_clean.resolve()),
+            "final_mp4_path": str(rendered_path.resolve()),
+            "human_script_text": script_text,
+            "human_subtitles_applied": True,
+        },
+    )
+
+    return {
+        "package_dir": str(pkg_dir.resolve()),
+        "package_name": package_name,
+        "clip_id": clip_id,
+        "duration": total_duration,
+        "aligned_segments": aligned_segments,
+        "rebuilt_paths": {k: str(v) for k, v in rebuilt.items()},
+        "output_mp4": str(rendered_path.resolve()),
+    }
+
+
+def process_pending_subtitle_replies(
+    config: dict[str, Any],
+    logger: logging.Logger | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Poll Telegram for HITL subtitle replies and process all pending jobs into Final Subtitled MP4s."""
+    resolved_paths = config["resolved_paths"]
+    data_root = resolved_paths["history_file"].parent
+    resolve_imports_dir = resolved_paths["resolve_imports_dir"]
+    telegram_cfg = config.get("telegram", {})
+
+    with _force_ipv4_for_telegram():
+        pending_jobs = collect_subtitle_requests_from_telegram(
+            telegram_cfg=telegram_cfg,
+            data_root=data_root,
+            logger=logger,
+        )
+
+    if not pending_jobs:
+        if logger:
+            logger.info("No pending HITL subtitle replies found.")
+        return []
+
+    results: list[dict[str, Any]] = []
+    for job in pending_jobs:
+        clip_id = str(job.get("clip_id", "clip_01"))
+        reply_mid = job.get("reply_message_id")
+        job_id = job.get("job_id")
+        pkg_dir_str = str(job.get("package_dir") or "").strip()
+        pkg_dir = Path(pkg_dir_str) if pkg_dir_str else _find_package_dir_for_clip(resolve_imports_dir, clip_id)
+
+        if pkg_dir is None or not (pkg_dir / "clip_package.json").is_file():
+            err_msg = f"Package directory missing for clip_id={clip_id}"
+            if logger:
+                logger.error("Skipping subtitle job %s: %s", job_id, err_msg)
+            update_subtitle_job_status(
+                data_root,
+                reply_message_id=reply_mid,
+                job_id=job_id,
+                status="failed",
+                error=err_msg,
+            )
+            continue
+
+        try:
+            res = apply_human_subtitles_to_package(
+                package_dir=pkg_dir,
+                script_text=str(job.get("script_text", "")),
+                config=config,
+                clean_mp4_path=Path(job["clean_mp4_path"]) if job.get("clean_mp4_path") else None,
+                mic_wav_path=Path(job["mic_wav_path"]) if job.get("mic_wav_path") else None,
+                logger=logger,
+            )
+            if not dry_run:
+                send_final_subtitled_video_to_telegram(
+                    telegram_cfg=telegram_cfg,
+                    output_mp4=Path(res["output_mp4"]),
+                    clip_id=clip_id,
+                    resolve_cfg=config.get("resolve_export", {}),
+                    duration=float(res.get("duration", 0.0)),
+                    reply_to_message_id=reply_mid,
+                    logger=logger,
+                )
+            update_subtitle_job_status(
+                data_root,
+                reply_message_id=reply_mid,
+                job_id=job_id,
+                status="done",
+                output_mp4=res["output_mp4"],
+            )
+            results.append(res)
+            if logger:
+                logger.info("Completed HITL subtitle job for %s -> %s", clip_id, res["output_mp4"])
+        except Exception as exc:
+            if logger:
+                logger.error("Failed HITL subtitle job for %s: %s", clip_id, exc)
+            update_subtitle_job_status(
+                data_root,
+                reply_message_id=reply_mid,
+                job_id=job_id,
+                status="failed",
+                error=str(exc),
+            )
+
+    return results
+
+
+def watch_subtitle_replies(
+    config_path: Path,
+    poll_interval: float = 15.0,
+    dry_run: bool = False,
+    max_iterations: int | None = None,
+) -> int:
+    """Continuously poll Telegram for HITL subtitle replies and deliver final subtitled MP4s."""
+    config = load_config(config_path)
+    logger = setup_logger("main_pipeline", config["resolved_paths"].get("log_dir"))
+    interval = max(2.0, float(poll_interval))
+    logger.info("Watching Telegram for HITL subtitle replies (poll_interval=%.1fs)...", interval)
+
+    iterations = 0
+    try:
+        while True:
+            iterations += 1
+            process_pending_subtitle_replies(config=config, logger=logger, dry_run=dry_run)
+            if max_iterations is not None and iterations >= max_iterations:
+                break
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        logger.info("Stopped watching Telegram subtitle replies.")
+    return 0
+
+
 def run_pipeline(
     config_path: Path,
     specific_video: Path | None = None,
@@ -472,6 +865,7 @@ def run_pipeline(
     dry_run: bool = False,
     markers_path: Path | None = None,
     markers_only: bool = False,
+    subtitle_mode: str | None = None,
 ) -> int:
     """Execute the end-to-end sequential stream highlight pipeline."""
     config = load_config(config_path)
@@ -481,6 +875,12 @@ def run_pipeline(
     videos_dir = resolved_paths["raw_videos_dir"]
     workspace_root = resolved_paths["workspace_dir"]
     history_path = resolved_paths["history_file"]
+
+    sub_cfg = config.get("subtitles") or {}
+    effective_sub_mode = str(subtitle_mode or sub_cfg.get("mode") or "auto").strip().lower()
+    is_hitl_draft = effective_sub_mode == "human_in_loop"
+    skip_precision_asr = is_hitl_draft and bool(sub_cfg.get("skip_precision_asr_in_draft", True))
+    skip_pass3 = is_hitl_draft and bool(sub_cfg.get("skip_pass3_in_draft", True))
 
     if cleanup_only:
         deleted = enforce_storage_hygiene(
@@ -497,9 +897,13 @@ def run_pipeline(
     run_dir = workspace_root / run_id
     data_root = history_path.parent
 
-    logger.info("=== Starting Viral Stream Highlight Pipeline (run_id=%s) ===", run_id)
+    logger.info(
+        "=== Starting Viral Stream Highlight Pipeline (run_id=%s, subtitle_mode=%s) ===",
+        run_id,
+        effective_sub_mode,
+    )
 
-    # Sync any Telegram morning feedback / glossary replies from prior runs before curating
+    # Sync any Telegram morning feedback / glossary / HITL subtitle replies from prior runs before curating
     if not skip_telegram and not dry_run:
         with _force_ipv4_for_telegram():
             sync_telegram_feedback(
@@ -552,15 +956,15 @@ def run_pipeline(
     )
 
     # Step 2b (Precision Polish & Dedicated Subtitle Verification):
-    # 1) While Ollama is unloaded (16GB VRAM safety), optionally re-transcribe selected clips
-    #    with Dual-ASR Whisper and unload Whisper before any local LLM reloads.
-    # 2) Run Pass 3a+3b Thai+English subtitle proofreading (Gemini 2.5 Flash Audio -> DeepSeek -> Ollama).
+    # Skipped in Phase 1 human_in_loop Clean Draft mode to save GPU & API cost!
     mic_wav_str = step1_data.get("mic_wav_path")
     game_wav_str = step1_data.get("game_wav_path")
     selected_clips = step2_data.get("selected_clips") or []
     if selected_clips:
         whisper_cfg = config.get("whisper", {})
-        if (
+        if skip_precision_asr:
+            logger.info("Skipping Step 2b precision ASR re-transcription (human_in_loop clean draft mode).")
+        elif (
             whisper_cfg.get("precision_retranscribe", True) is not False
             and mic_wav_str
             and Path(mic_wav_str).exists()
@@ -619,16 +1023,19 @@ def run_pipeline(
                     exc,
                 )
 
-        verified_clips = verify_and_proofread_subtitles(
-            config=config,
-            clips=selected_clips,
-            transcript_segments=step1_data.get("transcript_segments") or [],
-            mic_wav_path=Path(mic_wav_str) if (mic_wav_str and Path(mic_wav_str).exists()) else None,
-            game_wav_path=Path(game_wav_str) if (game_wav_str and Path(game_wav_str).exists()) else None,
-            run_dir=run_dir,
-            logger=logger,
-        )
-        step2_data["selected_clips"] = verified_clips
+        if skip_pass3:
+            logger.info("Skipping Pass 3 subtitle verification & proofreading (human_in_loop clean draft mode).")
+        else:
+            verified_clips = verify_and_proofread_subtitles(
+                config=config,
+                clips=selected_clips,
+                transcript_segments=step1_data.get("transcript_segments") or [],
+                mic_wav_path=Path(mic_wav_str) if (mic_wav_str and Path(mic_wav_str).exists()) else None,
+                game_wav_path=Path(game_wav_str) if (game_wav_str and Path(game_wav_str).exists()) else None,
+                run_dir=run_dir,
+                logger=logger,
+            )
+            step2_data["selected_clips"] = verified_clips
 
     # Step 3: DaVinci Resolve FCPXML 1.9 + SRT + ASS export
     step3_data = run_step3(
@@ -639,14 +1046,16 @@ def run_pipeline(
         logger=logger,
     )
 
-    # Step 4: Vertical 9:16 Preview Render (h264_nvenc)
+    # Step 4: Vertical 9:16 Preview Render (h264_nvenc; Clean Draft without subtitles in human_in_loop mode)
     clips_for_report: list[dict[str, Any]] = []
     if not skip_render:
-        step4_data = run_step4(
+        step4_data = _call_run_step4(
             config=config,
             step3_data=step3_data,
             run_dir=run_dir,
             logger=logger,
+            burn_subtitles=not is_hitl_draft,
+            output_suffix="_clean" if is_hitl_draft else "",
         )
         clips_for_report = step4_data.get("rendered_clips", [])
     else:
@@ -655,6 +1064,8 @@ def run_pipeline(
             clips_for_report.append(
                 {
                     "package_name": pkg["package_name"],
+                    "package_dir": pkg.get("package_dir", ""),
+                    "mic_wav_path": pkg.get("mic_wav_path", ""),
                     "clip_id": pkg["clip"]["clip_id"],
                     "viral_score": pkg["clip"]["viral_score"],
                     "category": pkg["clip"]["category"],
@@ -662,20 +1073,44 @@ def run_pipeline(
                     "caption_and_hashtags": pkg["clip"]["caption_and_hashtags"],
                     "fcpxml_path": pkg["fcpxml_path"],
                     "duration": pkg["timeline_plan"]["total_duration"],
+                    "is_clean_draft": is_hitl_draft,
                 }
             )
 
-    # Propagate curation badges (source, highlight_quote, marker_note) onto report dicts
+    # Propagate curation badges & Phase 2 package/audio/clean-master metadata onto report dicts
     clip_meta_by_id = {
         str(c.get("clip_id", "")): c for c in (step2_data.get("selected_clips") or [])
     }
+    pkg_by_clip_id = {
+        str((p.get("clip") or {}).get("clip_id", "")): p for p in (step3_data.get("packages") or [])
+    }
     for rclip in clips_for_report:
-        src_clip = clip_meta_by_id.get(str(rclip.get("clip_id", "")))
-        if not src_clip:
-            continue
-        for field in ("source", "highlight_quote", "marker_note", "force_include"):
-            if field in src_clip and field not in rclip:
-                rclip[field] = src_clip[field]
+        cid = str(rclip.get("clip_id", ""))
+        src_clip = clip_meta_by_id.get(cid)
+        if src_clip:
+            for field in ("source", "highlight_quote", "marker_note", "force_include"):
+                if field in src_clip and field not in rclip:
+                    rclip[field] = src_clip[field]
+        pkg = pkg_by_clip_id.get(cid)
+        if pkg:
+            rclip.setdefault("package_dir", pkg.get("package_dir", ""))
+            rclip.setdefault("mic_wav_path", pkg.get("mic_wav_path", "") or (str(Path(mic_wav_str).resolve()) if mic_wav_str else ""))
+        if is_hitl_draft:
+            rclip["is_clean_draft"] = True
+            clean_path = str(rclip.get("clean_mp4_path") or rclip.get("mp4_path") or "")
+            if clean_path:
+                rclip["clean_mp4_path"] = clean_path
+                if rclip.get("package_dir"):
+                    try:
+                        update_clip_package_metadata(
+                            Path(rclip["package_dir"]),
+                            {
+                                "clean_mp4_path": clean_path,
+                                "mic_wav_path": rclip.get("mic_wav_path", ""),
+                            },
+                        )
+                    except Exception:
+                        pass
 
     # Step 5: Telegram Morning Delivery & History Logging + 7-Day Storage Hygiene
     if not skip_telegram and not dry_run:
@@ -688,6 +1123,7 @@ def run_pipeline(
                 run_id=run_id,
                 data_root=data_root,
                 logger=logger,
+                is_clean_draft=is_hitl_draft,
             )
         except Exception as exc:
             logger.error("Telegram delivery failed (continuing pipeline): %s", exc)
@@ -717,7 +1153,7 @@ def run_pipeline(
     return 0
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="24/7 Local AI Viral Stream Highlight Pipeline")
     parser.add_argument(
         "--config",
@@ -740,13 +1176,87 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip full-stream Whisper/Quote Mining and process only manual marker windows",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--subtitle-mode",
+        choices=["auto", "human_in_loop"],
+        default=None,
+        help="Override subtitles.mode ('auto' burns ASR subs in Step 4; 'human_in_loop' renders clean draft)",
+    )
+    parser.add_argument(
+        "--process-subtitle-replies",
+        action="store_true",
+        help="Phase 2: Poll Telegram for reply-to-clip human scripts, align, burn subtitles, and send final MP4s",
+    )
+    parser.add_argument(
+        "--watch-subtitle-replies",
+        action="store_true",
+        help="Phase 2: Continuously poll Telegram for human subtitle replies every --poll-interval seconds",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=15.0,
+        help="Polling interval in seconds for --watch-subtitle-replies (default: 15)",
+    )
+    parser.add_argument(
+        "--apply-subtitles",
+        action="store_true",
+        help="Phase 2 manual CLI: apply human script to a clip package directory without Telegram",
+    )
+    parser.add_argument("--package-dir", default=None, help="Target Resolve clip package directory for --apply-subtitles")
+    parser.add_argument("--script-file", default=None, help="Path to UTF-8 text file containing human subtitle script")
+    parser.add_argument("--script-text", default=None, help="Inline human subtitle script text for --apply-subtitles")
+    parser.add_argument("--hook-text", default="", help="Optional hook banner override for --apply-subtitles")
+    parser.add_argument("--output-mp4", default=None, help="Optional output MP4 path override for --apply-subtitles")
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config_path = Path(args.config)
+
+    if args.apply_subtitles:
+        if not args.package_dir:
+            raise SystemExit("--apply-subtitles requires --package-dir")
+        if args.script_file:
+            script_text = Path(args.script_file).read_text(encoding="utf-8")
+        elif args.script_text is not None:
+            script_text = str(args.script_text)
+        else:
+            raise SystemExit("--apply-subtitles requires --script-file or --script-text")
+        config = load_config(config_path)
+        logger = setup_logger("main_pipeline", config["resolved_paths"].get("log_dir"))
+        res = apply_human_subtitles_to_package(
+            package_dir=Path(args.package_dir),
+            script_text=script_text,
+            config=config,
+            output_mp4_path=Path(args.output_mp4) if args.output_mp4 else None,
+            hook_text=str(args.hook_text or ""),
+            logger=logger,
+        )
+        logger.info("Manual Phase 2 subtitles applied -> %s", res["output_mp4"])
+        return 0
+
+    if args.watch_subtitle_replies:
+        return watch_subtitle_replies(
+            config_path=config_path,
+            poll_interval=args.poll_interval,
+            dry_run=args.dry_run,
+        )
+
+    if args.process_subtitle_replies:
+        config = load_config(config_path)
+        logger = setup_logger("main_pipeline", config["resolved_paths"].get("log_dir"))
+        processed = process_pending_subtitle_replies(
+            config=config,
+            logger=logger,
+            dry_run=args.dry_run,
+        )
+        logger.info("Processed %d HITL subtitle reply job(s).", len(processed))
+        return 0
+
     return run_pipeline(
-        config_path=Path(args.config),
+        config_path=config_path,
         specific_video=Path(args.video) if args.video else None,
         skip_lock_check=args.skip_lock_check,
         skip_render=args.skip_render,
@@ -755,6 +1265,7 @@ def main() -> int:
         dry_run=args.dry_run,
         markers_path=Path(args.markers) if args.markers else None,
         markers_only=args.markers_only,
+        subtitle_mode=args.subtitle_mode,
     )
 
 

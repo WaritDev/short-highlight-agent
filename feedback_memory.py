@@ -25,25 +25,44 @@ from typing import Any
 from pipeline_utils import clamp
 
 _GLOSSARY_PREFIX_RE = re.compile(r"^(?:แก้คำ|แก้เป็น|ศัพท์|คำ|fix|glossary)\s*[:：]\s*(.+)$", re.IGNORECASE)
+_SUB_CMD_RE = re.compile(r"^/sub(?:@\w+)?\s+(\S+)\s*\n([\s\S]+)$", re.IGNORECASE)
+_SUB_CMD_SINGLELINE_RE = re.compile(r"^/sub(?:@\w+)?\s+(\S+)\s+(.+)$", re.IGNORECASE)
+_OPTIONAL_SUB_REPLY_PREFIX_RE = re.compile(r"^(?:/sub|sub|ซับ)\s*[:：]?\s*\n?", re.IGNORECASE)
 
 
-def build_clip_feedback_markup(run_id: str, clip_id: str) -> str:
-    """Build Telegram InlineKeyboardMarkup JSON string for one-tap morning feedback."""
+def build_clip_feedback_markup(
+    run_id: str,
+    clip_id: str,
+    is_clean_draft: bool = False,
+) -> str:
+    """Build Telegram InlineKeyboardMarkup JSON string for one-tap morning feedback & HITL subtitle prompt."""
     # Keep callback_data strictly <= 64 bytes (Telegram Bot API limit)
     rid = str(run_id)[-15:]
     cid = str(clip_id)[:14]
-    keyboard = {
-        "inline_keyboard": [
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": "🔥 เด็ด (ชอบ)", "callback_data": f"fb:like:{rid}:{cid}"},
+            {"text": "😐 ธรรมดา", "callback_data": f"fb:boring:{rid}:{cid}"},
+        ],
+        [
+            {"text": "📝 ซับเพี้ยน", "callback_data": f"fb:bad_sub:{rid}:{cid}"},
+            {"text": "📷 กล้องผิด", "callback_data": f"fb:bad_cam:{rid}:{cid}"},
+        ],
+    ]
+    if is_clean_draft:
+        sub_cb = f"sub:req:{rid}:{cid}"
+        while len(sub_cb.encode("utf-8")) > 64 and len(cid) > 1:
+            cid = cid[:-1]
+            sub_cb = f"sub:req:{rid}:{cid}"
+        rows.append(
             [
-                {"text": "🔥 เด็ด (ชอบ)", "callback_data": f"fb:like:{rid}:{cid}"},
-                {"text": "😐 ธรรมดา", "callback_data": f"fb:boring:{rid}:{cid}"},
-            ],
-            [
-                {"text": "📝 ซับเพี้ยน", "callback_data": f"fb:bad_sub:{rid}:{cid}"},
-                {"text": "📷 กล้องผิด", "callback_data": f"fb:bad_cam:{rid}:{cid}"},
-            ],
-        ]
-    }
+                {
+                    "text": "✍️ เลือกใส่ซับ (Reply บทพูดใต้คลิปนี้)",
+                    "callback_data": sub_cb,
+                }
+            ]
+        )
+    keyboard = {"inline_keyboard": rows}
     return json.dumps(keyboard, ensure_ascii=False)
 
 
@@ -75,12 +94,29 @@ def record_delivered_clip(
     run_id: str,
     clip: dict[str, Any],
     telegram_message_id: int | None = None,
+    package_dir: str | Path | None = None,
+    clean_mp4_path: str | Path | None = None,
+    mic_wav_path: str | Path | None = None,
+    is_clean_draft: bool | None = None,
 ) -> None:
     """Persist metadata for a delivered clip so later Telegram reactions/replies map back cleanly."""
     hook = ""
     hooks = clip.get("hook_options") or []
     if hooks:
         hook = str(hooks[0]).strip()
+    pkg_dir_val = package_dir if package_dir is not None else clip.get("package_dir", "")
+    clean_mp4_val = clean_mp4_path if clean_mp4_path is not None else clip.get("clean_mp4_path", "")
+    mic_wav_val = mic_wav_path if mic_wav_path is not None else clip.get("mic_wav_path", "")
+    if is_clean_draft is None:
+        if "is_clean_draft" in clip:
+            draft_flag = bool(clip.get("is_clean_draft"))
+        elif "subtitles_burned" in clip:
+            draft_flag = not bool(clip.get("subtitles_burned"))
+        else:
+            draft_flag = False
+    else:
+        draft_flag = bool(is_clean_draft)
+
     record = {
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
         "run_id": str(run_id),
@@ -92,6 +128,10 @@ def record_delivered_clip(
         "viral_score": float(clip.get("viral_score", 0.0) or 0.0),
         "hook": hook,
         "duration": float(clip.get("duration", 0.0) or 0.0),
+        "package_dir": str(pkg_dir_val) if pkg_dir_val else "",
+        "clean_mp4_path": str(clean_mp4_val) if clean_mp4_val else "",
+        "mic_wav_path": str(mic_wav_val) if mic_wav_val else "",
+        "is_clean_draft": draft_flag,
     }
     _append_jsonl(delivered_path, record)
 
@@ -101,6 +141,7 @@ def _lookup_delivered(
     run_suffix: str = "",
     clip_id: str = "",
     message_id: int | None = None,
+    match_clip_id_only: bool = False,
 ) -> dict[str, Any] | None:
     for row in reversed(delivered_rows):
         if message_id is not None and row.get("telegram_message_id") == message_id:
@@ -108,7 +149,88 @@ def _lookup_delivered(
         if run_suffix and clip_id:
             if row.get("run_id_suffix") == run_suffix and row.get("clip_id") == clip_id:
                 return row
+    if match_clip_id_only and clip_id:
+        target = str(clip_id).strip().lower()
+        for row in reversed(delivered_rows):
+            if str(row.get("clip_id", "")).strip().lower() == target:
+                return row
     return None
+
+
+def _parse_sub_command(text: str) -> tuple[str, str] | None:
+    """Parse explicit `/sub <clip_id>\\n<script...>` (or single-line `/sub <clip_id> <script>`)."""
+    stripped = (text or "").strip()
+    if not stripped.lower().startswith("/sub"):
+        return None
+    m = _SUB_CMD_RE.match(stripped)
+    if m:
+        clip_id = m.group(1).strip()
+        script = m.group(2).strip()
+        if clip_id and script:
+            return clip_id, script
+    m2 = _SUB_CMD_SINGLELINE_RE.match(stripped)
+    if m2:
+        clip_id = m2.group(1).strip()
+        script = m2.group(2).strip()
+        if clip_id and script:
+            return clip_id, script
+    return None
+
+
+def _strip_optional_reply_prefix(text: str) -> str:
+    """Strip an optional `/sub:` or `ซับ:` header if a user typed one inside a direct reply."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if re.match(r"^(?:/sub|sub|ซับ)\s*[:：]", cleaned, re.IGNORECASE):
+        return _OPTIONAL_SUB_REPLY_PREFIX_RE.sub("", cleaned, count=1).strip()
+    return cleaned
+
+
+def load_pending_subtitle_jobs(data_root: Path) -> list[dict[str, Any]]:
+    """Return all pending HITL subtitle jobs from `pending_subtitles.jsonl`."""
+    pending_path = data_root / "pending_subtitles.jsonl"
+    rows = _read_jsonl(pending_path)
+    return [r for r in rows if str(r.get("status", "pending")).lower() == "pending"]
+
+
+def update_subtitle_job_status(
+    data_root: Path,
+    reply_message_id: int | None = None,
+    job_id: str | None = None,
+    status: str = "done",
+    output_mp4: str = "",
+    error: str = "",
+) -> bool:
+    """Update status of a queued HITL subtitle job in `pending_subtitles.jsonl`."""
+    pending_path = data_root / "pending_subtitles.jsonl"
+    rows = _read_jsonl(pending_path)
+    if not rows:
+        return False
+
+    updated = False
+    now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
+    for row in rows:
+        match_id = job_id is not None and row.get("job_id") == job_id
+        match_mid = reply_message_id is not None and row.get("reply_message_id") == reply_message_id
+        if match_id or match_mid:
+            row["status"] = status
+            row["updated_at"] = now_iso
+            if output_mp4:
+                row["output_mp4"] = str(output_mp4)
+            if error:
+                row["error"] = str(error)
+            updated = True
+
+    if updated:
+        pending_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = pending_path.with_suffix(".jsonl.tmp")
+        tmp_path.write_text(
+            "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+            encoding="utf-8",
+        )
+        tmp_path.replace(pending_path)
+    return updated
 
 
 def _extract_glossary_terms(note_text: str) -> list[str]:
@@ -150,19 +272,30 @@ def sync_telegram_feedback(
     data_root: Path,
     logger: logging.Logger | None = None,
 ) -> dict[str, Any]:
-    """Poll Telegram getUpdates once for button taps & replies, storing taste feedback locally."""
+    """Unified Telegram getUpdates poller for button taps, glossary replies, and HITL subtitle scripts.
+
+    Shares a single `feedback_state.json` update offset so feedback buttons and HITL subtitle
+    replies never steal updates from one another.
+    """
     bot_token = str(telegram_cfg.get("bot_token") or "").strip()
     chat_id = str(telegram_cfg.get("chat_id") or "").strip()
     if not bool(telegram_cfg.get("enabled", True)) or not bot_token or not chat_id:
-        return {"synced": 0, "glossary_added": 0}
+        return {"synced": 0, "glossary_added": 0, "subtitle_requests": 0}
 
     state_path = data_root / "feedback_state.json"
     memory_path = data_root / "feedback_memory.jsonl"
     delivered_path = data_root / "delivered_clips.jsonl"
+    pending_subtitles_path = data_root / "pending_subtitles.jsonl"
 
     state = _load_state(state_path)
     last_uid = int(state.get("last_update_id", 0))
     delivered_rows = _read_jsonl(delivered_path)
+    existing_jobs = _read_jsonl(pending_subtitles_path)
+    seen_reply_mids = {
+        row.get("reply_message_id")
+        for row in existing_jobs
+        if row.get("reply_message_id") is not None
+    }
     glossary: list[str] = [str(g).strip() for g in state.get("personal_glossary", []) if str(g).strip()]
 
     import requests  # type: ignore
@@ -179,11 +312,12 @@ def sync_telegram_feedback(
     except Exception as exc:
         if logger:
             logger.debug("Could not sync Telegram feedback (%s); skipping.", exc)
-        return {"synced": 0, "glossary_added": 0}
+        return {"synced": 0, "glossary_added": 0, "subtitle_requests": 0}
 
     updates = payload.get("result") or []
     synced = 0
     glossary_added = 0
+    subtitle_requests = 0
     max_uid = last_uid
 
     label_th = {
@@ -192,6 +326,42 @@ def sync_telegram_feedback(
         "bad_sub": "📝 ซับเพี้ยน (บันทึกไว้ปรับปรุง)",
         "bad_cam": "📷 กล้องไม่ตรง (บันทึกไว้แล้ว)",
     }
+
+    def _enqueue_subtitle_job(
+        matched_clip: dict[str, Any],
+        script_text: str,
+        reply_msg_id: int | None,
+    ) -> bool:
+        if reply_msg_id is not None and reply_msg_id in seen_reply_mids:
+            return False
+        cid = str(matched_clip.get("clip_id", "clip_01"))
+        rid = str(matched_clip.get("run_id", ""))
+        job = {
+            "job_id": f"{rid}_{cid}_{reply_msg_id or int(dt.datetime.now(dt.timezone.utc).timestamp())}",
+            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "run_id": rid,
+            "clip_id": cid,
+            "package_dir": str(matched_clip.get("package_dir", "")),
+            "clean_mp4_path": str(matched_clip.get("clean_mp4_path", "")),
+            "mic_wav_path": str(matched_clip.get("mic_wav_path", "")),
+            "script_text": script_text,
+            "reply_message_id": reply_msg_id,
+            "status": "pending",
+        }
+        _append_jsonl(pending_subtitles_path, job)
+        if reply_msg_id is not None:
+            seen_reply_mids.add(reply_msg_id)
+        ack_payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": f"รับบทพูดของ {cid} แล้ว กำลังจัด timing + ใส่ซับให้ครับ 🎬",
+        }
+        if reply_msg_id is not None:
+            ack_payload["reply_to_message_id"] = reply_msg_id
+        try:
+            requests.post(f"{api_base}/sendMessage", json=ack_payload, timeout=10)
+        except Exception:
+            pass
+        return True
 
     for upd in updates:
         if not isinstance(upd, dict):
@@ -238,6 +408,19 @@ def sync_telegram_feedback(
                     )
                 except Exception:
                     pass
+            elif len(parts) == 4 and parts[0] == "sub" and parts[1] == "req":
+                clip_id = parts[3]
+                try:
+                    requests.post(
+                        f"{api_base}/answerCallbackQuery",
+                        json={
+                            "callback_query_id": cb.get("id"),
+                            "text": f"Reply ใต้คลิป {clip_id} แล้วพิมพ์บทพูดจริงได้เลยครับ ✍️",
+                        },
+                        timeout=8,
+                    )
+                except Exception:
+                    pass
             continue
 
         msg = upd.get("message")
@@ -248,9 +431,26 @@ def sync_telegram_feedback(
             text = str(msg.get("text") or msg.get("caption") or "").strip()
             if not text:
                 continue
+            msg_id = msg.get("message_id")
             reply_to = msg.get("reply_to_message") or {}
             reply_mid = reply_to.get("message_id")
             matched = _lookup_delivered(delivered_rows, message_id=reply_mid) if reply_mid else None
+
+            # 1. Explicit `/sub <clip_id>\n<script lines...>` command (works even without replying)
+            sub_cmd = _parse_sub_command(text)
+            if sub_cmd is not None:
+                cmd_clip_id, cmd_script = sub_cmd
+                target_clip = matched or _lookup_delivered(
+                    delivered_rows,
+                    clip_id=cmd_clip_id,
+                    match_clip_id_only=True,
+                )
+                if target_clip is not None:
+                    if _enqueue_subtitle_job(target_clip, cmd_script, msg_id):
+                        subtitle_requests += 1
+                elif logger:
+                    logger.warning("Received /sub for unknown clip_id=%s; skipping.", cmd_clip_id)
+                continue
 
             new_terms = _extract_glossary_terms(text)
             for term in new_terms:
@@ -258,6 +458,20 @@ def sync_telegram_feedback(
                     glossary.append(term)
                     glossary_added += 1
 
+            # 2. Direct reply to a delivered clean-draft video message (non-glossary, non-feedback cmd)
+            if (
+                matched is not None
+                and bool(matched.get("is_clean_draft", False))
+                and not new_terms
+                and not text.startswith(("!", "/fb"))
+            ):
+                clean_script = _strip_optional_reply_prefix(text)
+                if clean_script:
+                    if _enqueue_subtitle_job(matched, clean_script, msg_id):
+                        subtitle_requests += 1
+                    continue
+
+            # 3. Existing feedback/glossary reply handling
             if matched is not None or new_terms or text.startswith(("!", "/fb")):
                 verdict = "note"
                 lower = text.lower()
@@ -292,13 +506,28 @@ def sync_telegram_feedback(
         state["personal_glossary"] = glossary[-80:]
         _save_state(state_path, state)
 
-    if logger and (synced or glossary_added):
+    if logger and (synced or glossary_added or subtitle_requests):
         logger.info(
-            "Synced %d Telegram feedback events (%d new personal glossary terms).",
+            "Synced %d Telegram feedback events (%d new glossary terms, %d subtitle requests).",
             synced,
             glossary_added,
+            subtitle_requests,
         )
-    return {"synced": synced, "glossary_added": glossary_added}
+    return {
+        "synced": synced,
+        "glossary_added": glossary_added,
+        "subtitle_requests": subtitle_requests,
+    }
+
+
+def collect_subtitle_requests_from_telegram(
+    telegram_cfg: dict[str, Any],
+    data_root: Path,
+    logger: logging.Logger | None = None,
+) -> list[dict[str, Any]]:
+    """Poll Telegram via the unified feedback offset and return all pending HITL subtitle jobs."""
+    sync_telegram_feedback(telegram_cfg=telegram_cfg, data_root=data_root, logger=logger)
+    return load_pending_subtitle_jobs(data_root)
 
 
 def load_personal_glossary(data_root: Path) -> list[str]:

@@ -1849,6 +1849,8 @@ def run_step3(
             "srt_path": str(srt_path.resolve()),
             "ass_path": str(ass_path.resolve()),
             "burn_ass_path": str(burn_ass_path.resolve()),
+            "mic_wav_path": str(Path(step1_data["mic_wav_path"]).resolve()) if step1_data.get("mic_wav_path") else "",
+            "clean_mp4_path": "",
             "obs_layout": clip_obs_layout,
             "clip": clip,
             "timeline_plan": timeline_plan,
@@ -1873,6 +1875,7 @@ def run_step3(
         "run_id": step1_data["run_id"],
         "date_tag": date_tag,
         "media_info": media_info,
+        "mic_wav_path": str(Path(step1_data["mic_wav_path"]).resolve()) if step1_data.get("mic_wav_path") else "",
         "packages": exported_packages,
     }
     (run_dir / "step3_output.json").write_text(
@@ -1880,6 +1883,277 @@ def run_step3(
         encoding="utf-8",
     )
     return step3_summary
+
+
+def update_clip_package_metadata(package_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
+    """Safely merge metadata updates (e.g. clean_mp4_path, mic_wav_path) into clip_package.json."""
+    pkg_json_path = Path(package_dir) / "clip_package.json"
+    if not pkg_json_path.is_file():
+        return {}
+    pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    for k, v in updates.items():
+        if v is not None:
+            pkg_meta[k] = v
+    pkg_json_path.write_text(json.dumps(pkg_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    return pkg_meta
+
+
+def _classify_word_hype_label(token_text: str) -> str:
+    """Classify a subtitle word into Remotion hype category: 'danger' | 'play' | 'normal'."""
+    if _HYPE_DANGER_RE.search(token_text):
+        return "danger"
+    if _HYPE_PLAY_RE.search(token_text):
+        return "play"
+    return "normal"
+
+
+def _build_verbatim_human_cues(
+    aligned_segments: list[dict[str, Any]],
+    style_cfg: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Chunk aligned verbatim human segments into punchy viral ASS/SRT/Remotion cues without altering text."""
+    pause_split_s = max(0.08, float(style_cfg.get("pause_split_ms", 250)) / 1000.0)
+    anticipation_s = float(style_cfg.get("anticipation_ms", -40)) / 1000.0
+    min_word_s = max(0.08, float(style_cfg.get("min_word_duration_ms", 180)) / 1000.0)
+    max_words_normal = max(1, int(style_cfg.get("max_words_normal", 3)))
+    max_words_fast = max(1, int(style_cfg.get("max_words_fast", 2)))
+    fast_wps = float(style_cfg.get("fast_velocity_wps", 3.6))
+    max_chars_line = max(10.0, float(style_cfg.get("max_chars_per_line", 18.0)))
+
+    cues: list[dict[str, Any]] = []
+
+    def _emit_bucket(bucket: list[dict[str, Any]]) -> None:
+        if not bucket:
+            return
+        fixed: list[dict[str, Any]] = []
+        for idx_b, item in enumerate(bucket):
+            w = dict(item)
+            if idx_b == 0:
+                w["join_before"] = ""
+            raw_s = float(w["start"]) + anticipation_s
+            raw_e = float(w["end"]) + anticipation_s
+            w["start"] = max(0.0, raw_s)
+            w["end"] = max(w["start"] + 0.05, raw_e)
+            if fixed and w["start"] < fixed[-1]["end"]:
+                w["start"] = fixed[-1]["end"]
+            if w["end"] <= w["start"] + 0.05:
+                w["end"] = w["start"] + min(min_word_s, 0.14)
+            w["start"] = round(w["start"], 3)
+            w["end"] = round(w["end"], 3)
+            fixed.append(w)
+
+        c_start = round(fixed[0]["start"], 3)
+        c_end = round(max(fixed[-1]["end"], c_start + min_word_s), 3)
+        fixed[-1]["end"] = c_end
+        cues.append(
+            {
+                "start": c_start,
+                "end": c_end,
+                "text": _join_phrase_tokens(fixed),
+                "words": fixed,
+                "is_teaser": False,
+            }
+        )
+
+    for seg in aligned_segments or []:
+        seg_text = str(seg.get("text", "")).strip()
+        if not seg_text:
+            continue
+        raw_words = seg.get("words") or []
+        norm_words: list[dict[str, Any]] = []
+        if raw_words:
+            for idx_w, w in enumerate(raw_words):
+                tok_txt = str(w.get("word", w.get("text", "")))
+                if not tok_txt:
+                    continue
+                norm_words.append(
+                    {
+                        "start": float(w.get("start", seg.get("start", 0.0))),
+                        "end": float(w.get("end", seg.get("end", 0.0))),
+                        "text": tok_txt,
+                        "join_before": "" if idx_w == 0 else str(w.get("join_before", " ")),
+                    }
+                )
+        if not norm_words:
+            norm_words = [
+                {
+                    "start": float(seg.get("start", 0.0)),
+                    "end": max(float(seg.get("start", 0.0)) + 0.1, float(seg.get("end", 0.1))),
+                    "text": seg_text,
+                    "join_before": "",
+                }
+            ]
+
+        target_max = max_words_fast if _is_fast_or_hype_segment(norm_words, fast_wps) else max_words_normal
+        bucket: list[dict[str, Any]] = []
+        bucket_vis = 0.0
+        for item in norm_words:
+            item_vis = _visual_char_len(item["text"])
+            pause_gap = (float(item["start"]) - float(bucket[-1]["end"])) if bucket else 0.0
+            would_exceed_chars = bool(bucket) and (bucket_vis + item_vis > max_chars_line)
+            would_exceed_words = bool(bucket) and (len(bucket) >= target_max)
+            if bucket and (pause_gap > pause_split_s or would_exceed_chars or would_exceed_words):
+                _emit_bucket(bucket)
+                bucket = []
+                bucket_vis = 0.0
+            bucket.append(item)
+            sep_vis = 0.55 if (len(bucket) > 1 and item.get("join_before", " ") == " ") else 0.0
+            bucket_vis += item_vis + sep_vis
+        _emit_bucket(bucket)
+
+    # Prevent overlaps between consecutive cues while keeping timestamps monotonic
+    for idx in range(len(cues) - 1):
+        curr = cues[idx]
+        nxt = cues[idx + 1]
+        if float(nxt["start"]) - float(curr["start"]) > min_word_s and float(curr["end"]) - float(curr["start"]) < min_word_s:
+            curr["end"] = round(min(float(nxt["start"]), float(curr["start"]) + min_word_s), 3)
+        gap = float(nxt["start"]) - float(curr["end"])
+        if gap < 0 or (0 < gap <= 0.08):
+            curr["end"] = nxt["start"]
+        if curr.get("words"):
+            curr["words"][-1]["end"] = round(min(float(curr["words"][-1]["end"]), float(curr["end"])), 3)
+
+    return cues
+
+
+def rebuild_subtitles_from_human_script(
+    package_dir: Path,
+    aligned_segments: list[dict[str, Any]],
+    config: dict[str, Any],
+    hook_text: str = "",
+) -> dict[str, Path]:
+    """Rebuild SRT, ASS, preview_burn.ass, and remotion_captions.json from aligned human script.
+
+    Preserves 100% verbatim human spelling/words while applying existing viral pop-in & semantic
+    hype styling.
+    """
+    pkg_dir = Path(package_dir)
+    pkg_json_path = pkg_dir / "clip_package.json"
+    if not pkg_json_path.is_file():
+        raise FileNotFoundError(f"clip_package.json not found in {pkg_dir}")
+
+    pkg_meta = json.loads(pkg_json_path.read_text(encoding="utf-8"))
+    render_cfg = config.get("render", {}) or {}
+    resolve_cfg = config.get("resolve_export", {}) or {}
+    obs_layout = pkg_meta.get("obs_layout") or config.get("obs_layout", {}) or {}
+    timeline_plan = pkg_meta.get("timeline_plan") or {}
+    clip = pkg_meta.get("clip") or {}
+
+    width = int(resolve_cfg.get("width", 1080))
+    height = int(resolve_cfg.get("height", 1920))
+    fps = int((render_cfg.get("remotion") or {}).get("fps", resolve_cfg.get("fps", 60)))
+    total_duration = float(timeline_plan.get("total_duration", 0.0))
+    if total_duration <= 0.0 and aligned_segments:
+        total_duration = max(float(s.get("end", 0.0)) for s in aligned_segments)
+
+    resolved_hook = str(hook_text or "").strip()
+    if not resolved_hook:
+        resolved_hook = str(timeline_plan.get("hook_title") or "").strip()
+    if not resolved_hook:
+        hooks = clip.get("hook_options") or []
+        resolved_hook = str(hooks[0]).strip() if hooks else ""
+
+    style_cfg = resolve_subtitle_style_config(render_cfg, resolve_cfg)
+    cues = _build_verbatim_human_cues(aligned_segments, style_cfg=style_cfg)
+
+    srt_content = generate_srt_content(cues)
+    ass_content = generate_ass_content(
+        subtitles=cues,
+        render_cfg=render_cfg,
+        resolve_cfg=resolve_cfg,
+        hook_title=None,
+        total_duration=total_duration,
+    )
+    burn_ass_content = generate_ass_content(
+        subtitles=cues,
+        render_cfg=render_cfg,
+        resolve_cfg=resolve_cfg,
+        hook_title=resolved_hook or None,
+        total_duration=total_duration,
+    )
+
+    srt_path = pkg_dir / "subtitles.srt"
+    ass_path = pkg_dir / "subtitles.ass"
+    burn_ass_path = pkg_dir / "preview_burn.ass"
+    remotion_json_path = pkg_dir / "remotion_captions.json"
+
+    srt_path.write_text(srt_content, encoding="utf-8")
+    ass_path.write_text(ass_content, encoding="utf-8")
+    burn_ass_path.write_text(burn_ass_content, encoding="utf-8")
+
+    # Also keep legacy <package_name>.srt / <package_name>.ass synced if present in clip_package.json
+    for legacy_key, content in (("srt_path", srt_content), ("ass_path", ass_content)):
+        legacy_str = str(pkg_meta.get(legacy_key) or "").strip()
+        if legacy_str:
+            legacy_p = Path(legacy_str)
+            if legacy_p.parent == pkg_dir and legacy_p.name not in {"subtitles.srt", "subtitles.ass"}:
+                try:
+                    legacy_p.write_text(content, encoding="utf-8")
+                except OSError:
+                    pass
+
+    # Build Remotion props JSON matching remotion/src/types.ts contract
+    vfx_profile = str((render_cfg.get("vfx") or {}).get("profile", "prx_glitch")).lower()
+    theme = "fullsense" if "fullsense" in vfx_profile else "prx"
+    split_top_height = int(obs_layout.get("split_top_height", config.get("obs_layout", {}).get("split_top_height", 1260)))
+
+    remotion_captions: list[dict[str, Any]] = []
+    for cue in cues:
+        rem_words = [
+            {
+                "word": str(w["text"]),
+                "start": float(w["start"]),
+                "end": float(w["end"]),
+                "hype": _classify_word_hype_label(str(w["text"])),
+            }
+            for w in (cue.get("words") or [])
+        ]
+        remotion_captions.append(
+            {
+                "start": float(cue["start"]),
+                "end": float(cue["end"]),
+                "text": str(cue["text"]),
+                "words": rem_words,
+            }
+        )
+
+    remotion_props = {
+        "width": width,
+        "height": height,
+        "fps": fps,
+        "durationInFrames": max(1, int(round(total_duration * fps))),
+        "hookTitle": resolved_hook,
+        "category": str(clip.get("category", "")),
+        "theme": theme,
+        "splitTopHeight": split_top_height,
+        "showNeonDivider": False,
+        "renderCaptions": True,
+        "markers": [],
+        "captions": remotion_captions,
+    }
+    remotion_json_path.write_text(
+        json.dumps(remotion_props, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # Persist rebuilt state back into clip_package.json
+    timeline_plan["subtitles"] = cues
+    if resolved_hook:
+        timeline_plan["hook_title"] = resolved_hook
+    pkg_meta["timeline_plan"] = timeline_plan
+    pkg_meta["srt_path"] = str(srt_path.resolve())
+    pkg_meta["ass_path"] = str(ass_path.resolve())
+    pkg_meta["burn_ass_path"] = str(burn_ass_path.resolve())
+    pkg_meta["remotion_caption_json"] = str(remotion_json_path.resolve())
+    pkg_meta["human_subtitles_applied"] = True
+    pkg_json_path.write_text(json.dumps(pkg_meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    return {
+        "srt_path": srt_path.resolve(),
+        "ass_path": ass_path.resolve(),
+        "burn_ass_path": burn_ass_path.resolve(),
+        "remotion_caption_json": remotion_json_path.resolve(),
+    }
 
 
 def main() -> None:
