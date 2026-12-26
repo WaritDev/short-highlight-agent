@@ -13,7 +13,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 PC_HOST="${PC_HOST:-}"
-PC_REPO_DIR="${PC_REPO_DIR:-C:\\Users\\warit\\short-highlight-agent}"
+PC_REPO_DIR="${PC_REPO_DIR:-C:\\Users\\warit\\Documents\\Development\\short-highlight-agent}"
 PC_PYTHON="${PC_PYTHON:-}"
 BRANCH="${BRANCH:-}"
 SKIP_PUSH="${DEPLOY_SKIP_PUSH:-0}"
@@ -32,7 +32,7 @@ Usage: ./scripts/deploy_to_pc.sh [options]
 
 Options:
   --host <user@host|alias>  SSH host or alias for WARIT-PC (or env PC_HOST)
-  --dir <windows-path>      Repo path on WARIT-PC (default: C:\Users\warit\short-highlight-agent)
+  --dir <windows-path>      Repo path on WARIT-PC (default: C:\Users\warit\Documents\Development\short-highlight-agent)
   --python <windows-path>   Explicit Python path on WARIT-PC (auto-detects .venv\Scripts\python.exe)
   --branch <name>           Git branch to deploy (default: current local branch)
   --no-push                 Skip `git push origin <branch>` on Mac
@@ -191,6 +191,7 @@ PS_SKIP_REMOTE_CHECK=$([[ "${SKIP_REMOTE_CHECK}" == "1" ]] && echo '$true' || ec
 
 REMOTE_PS="$(cat <<EOF
 \$ErrorActionPreference = 'Stop'
+\$ProgressPreference = 'SilentlyContinue'
 try {
 \$RepoDir = ${PS_REPO_DIR}
 \$Branch = ${PS_BRANCH}
@@ -392,4 +393,4 @@ BOOTSTRAP_B64="$(printf '%s' 'Invoke-Expression ([Console]::In.ReadToEnd())' | "
 
 echo "==> [Mac] Connecting to ${PC_HOST} via SSH..."
 printf '%s\n' "${REMOTE_PS}" | ssh -o ConnectTimeout=10 "${PC_HOST}" \
-    "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand ${BOOTSTRAP_B64}"
+    "powershell -NoProfile -NonInteractive -OutputFormat Text -ExecutionPolicy Bypass -EncodedCommand ${BOOTSTRAP_B64}"
