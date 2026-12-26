@@ -734,14 +734,20 @@ class TestFeedbackMemoryHitlReplies(unittest.TestCase):
 
 
 class TestMainPipelineHitlPhases(unittest.TestCase):
-    def tearDown(self) -> None:
+    @staticmethod
+    def _close_pipeline_log_handlers() -> None:
         mp_logger = logging.getLogger("main_pipeline")
         for handler in list(mp_logger.handlers):
             handler.close()
             mp_logger.removeHandler(handler)
 
+    def tearDown(self) -> None:
+        self._close_pipeline_log_handlers()
+
     def test_phase1_human_in_loop_draft_mode_skips_pass2b_and_pass3(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        td_obj = tempfile.TemporaryDirectory()
+        try:
+            td = td_obj.name
             tmp = Path(td)
             cfg = _make_hitl_config(tmp, mode="human_in_loop")
             cfg_path = tmp / "config.json"
@@ -866,6 +872,9 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             # Verify clip_package.json also persisted clean_mp4_path
             saved_pkg = json.loads((Path(delivered_rows[0]["package_dir"]) / "clip_package.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_pkg["clean_mp4_path"], delivered_rows[0]["clean_mp4_path"])
+        finally:
+            self._close_pipeline_log_handlers()
+            td_obj.cleanup()
 
     def test_phase2_process_subtitle_replies_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -947,7 +956,9 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             self.assertEqual(feedback_memory.load_pending_subtitle_jobs(tmp), [])
 
     def test_phase2_manual_cli_apply_subtitles_and_watch_loop(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        td_obj = tempfile.TemporaryDirectory()
+        try:
+            td = td_obj.name
             tmp = Path(td)
             cfg = _make_hitl_config(tmp, mode="human_in_loop")
             cfg_path = tmp / "config.json"
@@ -1001,9 +1012,14 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             self.assertEqual(w_rc, 0)
             self.assertEqual(poll_mock.call_count, 2)
             sleep_mock.assert_called_once_with(15.0)
+        finally:
+            self._close_pipeline_log_handlers()
+            td_obj.cleanup()
 
     def test_subtitle_mode_auto_override_preserves_legacy_behavior(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        td_obj = tempfile.TemporaryDirectory()
+        try:
+            td = td_obj.name
             tmp = Path(td)
             cfg = _make_hitl_config(tmp, mode="human_in_loop")
             cfg_path = tmp / "config.json"
@@ -1066,6 +1082,9 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             # In auto mode, burn_subtitles=False and output_suffix="_clean" must NOT be passed
             self.assertNotIn("burn_subtitles", s4_mock.call_args.kwargs)
             self.assertNotIn("output_suffix", s4_mock.call_args.kwargs)
+        finally:
+            self._close_pipeline_log_handlers()
+            td_obj.cleanup()
 
 
 if __name__ == "__main__":
