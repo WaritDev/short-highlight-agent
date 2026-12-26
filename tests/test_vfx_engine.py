@@ -4,6 +4,7 @@ Remotion transparent overlay compositing fallback, and fast Phase-2 subtitle bur
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sys
@@ -51,6 +52,24 @@ def _sample_segments(with_teaser: bool = True) -> list[dict]:
             "is_teaser": False,
         }
     ]
+
+
+@contextlib.contextmanager
+def _patch_remotion_import(*, return_value=None, side_effect=None):
+    """Intercept only `scripts.render_remotion_overlay` imports without breaking stdlib/mock resolution."""
+    import importlib as _real_importlib
+
+    real_import = _real_importlib.import_module
+
+    def _scoped_import(name: str, package: str | None = None):
+        if name == "scripts.render_remotion_overlay":
+            if side_effect is not None:
+                raise side_effect
+            return return_value
+        return real_import(name, package)
+
+    with mock.patch.object(step4_preview_render.importlib, "import_module", side_effect=_scoped_import):
+        yield
 
 
 def _sample_obs_layout(mode: str = "split_webcam") -> dict:
@@ -321,8 +340,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 return mock.Mock(returncode=0)
 
             # Simulate scripts.render_remotion_overlay missing -> graceful fallback to pure FFmpeg VFX
-            with mock.patch("step4_preview_render.importlib.import_module", side_effect=ImportError("no remotion")):
-                with mock.patch("step4_preview_render.run_command", side_effect=fake_run):
+            with _patch_remotion_import(side_effect=ImportError("no remotion")):
+                with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run):
                     step4_out = step4_preview_render.run_step4(
                         config=cfg,
                         step3_data=step3_data,
@@ -371,8 +390,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"MP4_WITH_REMOTION")
                 return mock.Mock(returncode=0)
 
-            with mock.patch("step4_preview_render.importlib.import_module", return_value=fake_rem_mod):
-                with mock.patch("step4_preview_render.run_command", side_effect=fake_run):
+            with _patch_remotion_import(return_value=fake_rem_mod):
+                with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run):
                     mp4_path, _ = step4_preview_render.render_clip_preview(
                         package=pkg,
                         media_info=media_info,
@@ -460,8 +479,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"FINAL_REM_MP4")
                 return mock.Mock(returncode=0)
 
-            with mock.patch("step4_preview_render.importlib.import_module", return_value=fake_rem_mod):
-                with mock.patch("step4_preview_render.run_command", side_effect=fake_run_ok):
+            with _patch_remotion_import(return_value=fake_rem_mod):
+                with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run_ok):
                     step4_preview_render.burn_subtitles_on_clean_master(
                         clean_mp4=clean_mp4,
                         ass_path=ass_path,
@@ -485,8 +504,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 return mock.Mock(returncode=0)
 
             final_fb = tmp / "Output_Shorts" / "2026-12-26_clip_01_fb.mp4"
-            with mock.patch("step4_preview_render.importlib.import_module", return_value=fake_rem_none):
-                with mock.patch("step4_preview_render.run_command", side_effect=fake_run_fb):
+            with _patch_remotion_import(return_value=fake_rem_none):
+                with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run_fb):
                     step4_preview_render.burn_subtitles_on_clean_master(
                         clean_mp4=clean_mp4,
                         ass_path=ass_path,
@@ -535,8 +554,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 rel_out = Path("final_out/subbed.mp4")
                 rel_cap = Path("Resolve_Imports/2026-12-26_clip_01/remotion_captions.json")
 
-                with mock.patch("step4_preview_render.importlib.import_module", return_value=fake_rem_mod):
-                    with mock.patch("step4_preview_render.run_command", side_effect=fake_run):
+                with _patch_remotion_import(return_value=fake_rem_mod):
+                    with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run):
                         result = step4_preview_render.burn_subtitles_on_clean_master(
                             clean_mp4=rel_clean,
                             ass_path=rel_ass,
@@ -578,8 +597,8 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                 Path(cmd[-1]).write_bytes(b"PREVIEW_MP4")
                 return mock.Mock(returncode=0)
 
-            with mock.patch("step4_preview_render.importlib.import_module", side_effect=ImportError("no remotion")):
-                with mock.patch("step4_preview_render.run_command", side_effect=fake_run):
+            with _patch_remotion_import(side_effect=ImportError("no remotion")):
+                with mock.patch.object(step4_preview_render, "run_command", side_effect=fake_run):
                     out = step4_preview_render.run_step4(cfg, step3_data, run_dir)
 
             self.assertEqual(len(cmds), 1)

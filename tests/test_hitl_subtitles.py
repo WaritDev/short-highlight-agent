@@ -392,13 +392,14 @@ class TestSubtitleAligner(unittest.TestCase):
             fake_model.align.return_value = fake_result
             fake_stable_mod = types.SimpleNamespace(load_model=mock.Mock(return_value=fake_model))
 
-            with mock.patch.dict(sys.modules, {"stable_whisper": fake_stable_mod}):
-                aligned = subtitle_aligner.align_human_script(
-                    script_text="เฮ้ย โลว์แล้ว Vandal!",
-                    audio_path=wav_path,
-                    total_duration=4.0,
-                    backend="stable_ts",
-                )
+            with mock.patch.object(subtitle_aligner, "_get_optional_thai_tokenizer", return_value=None):
+                with mock.patch.dict(sys.modules, {"stable_whisper": fake_stable_mod}):
+                    aligned = subtitle_aligner.align_human_script(
+                        script_text="เฮ้ย โลว์แล้ว Vandal!",
+                        audio_path=wav_path,
+                        total_duration=4.0,
+                        backend="stable_ts",
+                    )
 
             fake_model.align.assert_called_once()
             self.assertEqual(fake_model.align.call_args.kwargs.get("language"), "th")
@@ -828,15 +829,16 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             )
 
             with mock.patch("main_pipeline.run_step1", return_value=fake_step1):
-                with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
-                    with mock.patch("main_pipeline.retranscribe_clip_windows") as precision_mock:
-                        with mock.patch("main_pipeline.verify_and_proofread_subtitles") as pass3_mock:
-                            with mock.patch("main_pipeline.run_step4", side_effect=fake_run_step4):
-                                with mock.patch.dict(sys.modules, {"requests": fake_requests}):
-                                    rc = main_pipeline.run_pipeline(
-                                        config_path=cfg_path,
-                                        skip_lock_check=True,
-                                    )
+                with mock.patch("main_pipeline.step2_llm_curator.mine_quote_candidates", side_effect=lambda **kw: kw["step1_data"]):
+                    with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
+                        with mock.patch("main_pipeline.retranscribe_clip_windows") as precision_mock:
+                            with mock.patch("main_pipeline.verify_and_proofread_subtitles") as pass3_mock:
+                                with mock.patch("main_pipeline.run_step4", side_effect=fake_run_step4):
+                                    with mock.patch.dict(sys.modules, {"requests": fake_requests}):
+                                        rc = main_pipeline.run_pipeline(
+                                            config_path=cfg_path,
+                                            skip_lock_check=True,
+                                        )
 
             self.assertEqual(rc, 0)
             precision_mock.assert_not_called()
@@ -922,9 +924,10 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
                 post=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock())),
             )
 
-            with mock.patch.object(step4_preview_render, "burn_subtitles_on_clean_master", side_effect=fake_burn, create=True):
-                with mock.patch.dict(sys.modules, {"requests": fake_req}):
-                    results = main_pipeline.process_pending_subtitle_replies(config=cfg)
+            with mock.patch.object(subtitle_aligner, "_align_with_stable_ts", return_value=None):
+                with mock.patch.object(step4_preview_render, "burn_subtitles_on_clean_master", side_effect=fake_burn, create=True):
+                    with mock.patch.dict(sys.modules, {"requests": fake_req}):
+                        results = main_pipeline.process_pending_subtitle_replies(config=cfg)
 
             self.assertEqual(len(results), 1)
             self.assertEqual(len(burn_calls), 1)
@@ -965,20 +968,21 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
                 Path(output_mp4).write_bytes(b"MANUAL_FINAL_MP4")
                 return Path(output_mp4)
 
-            with mock.patch.object(step4_preview_render, "burn_subtitles_on_clean_master", side_effect=fake_burn, create=True):
-                rc = main_pipeline.main(
-                    [
-                        "--config",
-                        str(cfg_path),
-                        "--apply-subtitles",
-                        "--package-dir",
-                        str(pkg_dir),
-                        "--script-file",
-                        str(script_file),
-                        "--output-mp4",
-                        str(custom_out),
-                    ]
-                )
+            with mock.patch.object(subtitle_aligner, "_align_with_stable_ts", return_value=None):
+                with mock.patch.object(step4_preview_render, "burn_subtitles_on_clean_master", side_effect=fake_burn, create=True):
+                    rc = main_pipeline.main(
+                        [
+                            "--config",
+                            str(cfg_path),
+                            "--apply-subtitles",
+                            "--package-dir",
+                            str(pkg_dir),
+                            "--script-file",
+                            str(script_file),
+                            "--output-mp4",
+                            str(custom_out),
+                        ]
+                    )
             self.assertEqual(rc, 0)
             self.assertTrue(custom_out.is_file())
             srt_text = (pkg_dir / "subtitles.srt").read_text(encoding="utf-8")
@@ -1046,15 +1050,16 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             }
 
             with mock.patch("main_pipeline.run_step1", return_value=fake_step1):
-                with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
-                    with mock.patch("main_pipeline.verify_and_proofread_subtitles", side_effect=lambda **kw: kw["clips"]) as p3_mock:
-                        with mock.patch("main_pipeline.run_step4", return_value={"rendered_clips": []}) as s4_mock:
-                            rc = main_pipeline.run_pipeline(
-                                config_path=cfg_path,
-                                skip_lock_check=True,
-                                skip_telegram=True,
-                                subtitle_mode="auto",
-                            )
+                with mock.patch("main_pipeline.step2_llm_curator.mine_quote_candidates", side_effect=lambda **kw: kw["step1_data"]):
+                    with mock.patch("main_pipeline.run_step2", return_value=fake_step2):
+                        with mock.patch("main_pipeline.verify_and_proofread_subtitles", side_effect=lambda **kw: kw["clips"]) as p3_mock:
+                            with mock.patch("main_pipeline.run_step4", return_value={"rendered_clips": []}) as s4_mock:
+                                rc = main_pipeline.run_pipeline(
+                                    config_path=cfg_path,
+                                    skip_lock_check=True,
+                                    skip_telegram=True,
+                                    subtitle_mode="auto",
+                                )
             self.assertEqual(rc, 0)
             p3_mock.assert_called_once()
             s4_mock.assert_called_once()
