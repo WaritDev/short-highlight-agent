@@ -1,0 +1,27 @@
+{
+  "name": "short-highlight-agent-remotion",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Remotion 4 transparent alpha esports motion graphics overlay for short-highlight-agent (PRX / FULL SENSE Valorant glitch aesthetic).",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "build": "remotion bundle src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "render:sample:prores": "remotion render src/index.ts EsportsGlitchOverlay out/sample_overlay.mov --codec=prores --prores-profile=4444 --image-format=png --pixel-format=yuva444p10le",
+    "render:sample:vp9": "remotion render src/index.ts EsportsGlitchOverlay out/sample_overlay.webm --codec=vp9 --image-format=png --pixel-format=yuva420p"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.242"
+  },
+  "devDependencies": {
+    "@remotion/cli": "^4.0.242",
+    "@types/react": "^18.3.12",
+    "@types/web": "^0.0.166",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
