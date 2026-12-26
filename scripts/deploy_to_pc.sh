@@ -21,6 +21,8 @@ SKIP_LOCAL_CHECK="${DEPLOY_SKIP_LOCAL_CHECK:-0}"
 LOCAL_PYTEST="${DEPLOY_LOCAL_PYTEST:-0}"
 SKIP_REMOTE_CHECK="${DEPLOY_SKIP_REMOTE_CHECK:-0}"
 INSTALL_DEPS="${DEPLOY_INSTALL_DEPS:-0}"
+INSTALL_EXTRAS="${DEPLOY_INSTALL_EXTRAS:-0}"
+SKIP_EXTRAS="${DEPLOY_SKIP_EXTRAS:-0}"
 SYNC_HERMES="${DEPLOY_SYNC_HERMES:-0}"
 DRY_RUN=0
 
@@ -38,6 +40,8 @@ Options:
   --local-pytest            Also run `pytest` locally on Mac before pushing
   --skip-remote-check       Skip remote py_compile / pytest verification on WARIT-PC
   --install-deps            Force `pip install -r requirements.txt` on WARIT-PC
+  --install-extras          Force install/update Remotion (`npm install`) & `stable-ts` on WARIT-PC
+  --skip-extras             Skip auto-install of Remotion (`node_modules`) & `stable-ts`
   --sync-hermes             Run scripts\setup_hermes_agents.ps1 on WARIT-PC after pull
   --dry-run                 Show plan and remote PowerShell script without pushing or SSHing
   -h, --help                Show this help message
@@ -84,6 +88,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --install-deps)
             INSTALL_DEPS=1
+            shift
+            ;;
+        --install-extras)
+            INSTALL_EXTRAS=1
+            shift
+            ;;
+        --skip-extras)
+            SKIP_EXTRAS=1
             shift
             ;;
         --sync-hermes)
@@ -172,6 +184,8 @@ PS_REPO_DIR="$(ps_quote "${PC_REPO_DIR}")"
 PS_BRANCH="$(ps_quote "${BRANCH}")"
 PS_PYTHON="$(ps_quote "${PC_PYTHON}")"
 PS_INSTALL_DEPS=$([[ "${INSTALL_DEPS}" == "1" ]] && echo '$true' || echo '$false')
+PS_INSTALL_EXTRAS=$([[ "${INSTALL_EXTRAS}" == "1" ]] && echo '$true' || echo '$false')
+PS_SKIP_EXTRAS=$([[ "${SKIP_EXTRAS}" == "1" ]] && echo '$true' || echo '$false')
 PS_SYNC_HERMES=$([[ "${SYNC_HERMES}" == "1" ]] && echo '$true' || echo '$false')
 PS_SKIP_REMOTE_CHECK=$([[ "${SKIP_REMOTE_CHECK}" == "1" ]] && echo '$true' || echo '$false')
 
@@ -182,6 +196,8 @@ try {
 \$Branch = ${PS_BRANCH}
 \$PythonOverride = ${PS_PYTHON}
 \$ForceInstallDeps = ${PS_INSTALL_DEPS}
+\$ForceInstallExtras = ${PS_INSTALL_EXTRAS}
+\$SkipExtras = ${PS_SKIP_EXTRAS}
 \$SyncHermes = ${PS_SYNC_HERMES}
 \$SkipRemoteCheck = ${PS_SKIP_REMOTE_CHECK}
 
@@ -265,6 +281,48 @@ if (\$ForceInstallDeps -or \$ReqChanged) {
     Assert-LastExit 'pip install -r requirements.txt'
 }
 
+if (-not \$SkipExtras) {
+    # Remotion overlay dependencies (remotion\node_modules)
+    \$RemotionDir = Join-Path \$RepoDir 'remotion'
+    \$RemotionPkg = Join-Path \$RemotionDir 'package.json'
+    \$RemotionNodeModules = Join-Path \$RemotionDir 'node_modules'
+    \$RemotionChanged = \$ChangedFiles | Where-Object { \$_ -eq 'remotion/package.json' -or \$_ -eq 'remotion/package-lock.json' }
+    if ((Test-Path -LiteralPath \$RemotionPkg) -and (\$ForceInstallExtras -or (-not (Test-Path -LiteralPath \$RemotionNodeModules)) -or \$RemotionChanged)) {
+        \$NpmCmd = Get-Command npm -ErrorAction SilentlyContinue
+        if (\$NpmCmd) {
+            Write-Host '==> [PC] Installing Remotion dependencies (remotion\npm install)...'
+            Push-Location -LiteralPath \$RemotionDir
+            try {
+                & \$NpmCmd.Source install
+                Assert-LastExit 'remotion npm install'
+            } finally {
+                Pop-Location
+            }
+        } else {
+            Write-Host 'WARNING: npm not found on PATH; install Node.js 20+ LTS on PC to enable Remotion overlays (falling back to pure-FFmpeg VFX).'
+        }
+    }
+
+    # Forced Alignment dependency (stable-ts) in selected Python venv (preserving existing CUDA torch)
+    & \$PythonExe -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('stable_whisper') else 1)"
+    \$HasStableTs = (\$LASTEXITCODE -eq 0)
+    if (\$ForceInstallExtras -or (-not \$HasStableTs)) {
+        Write-Host '==> [PC] Installing stable-ts for Forced Alignment (preserving existing CUDA torch)...'
+        \$HadCuda = \$false
+        & \$PythonExe -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('torch') and __import__('torch').cuda.is_available() else 1)"
+        if (\$LASTEXITCODE -eq 0) { \$HadCuda = \$true }
+        & \$PythonExe -m pip install --upgrade-strategy only-if-needed stable-ts
+        Assert-LastExit 'pip install stable-ts'
+        & \$PythonExe -c "import stable_whisper, importlib.util; has_torch = importlib.util.find_spec('torch') is not None; t = __import__('torch') if has_torch else None; print('stable-ts ready' + (' | torch=' + t.__version__ + ' cuda=' + str(t.cuda.is_available()) if t else ''))"
+        if (\$LASTEXITCODE -eq 0 -and \$HadCuda) {
+            & \$PythonExe -c "import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)"
+            if (\$LASTEXITCODE -ne 0) {
+                Write-Host 'WARNING: CUDA PyTorch became unavailable after installing stable-ts! Reinstall CUDA torch wheel in .venv.'
+            }
+        }
+    }
+}
+
 \$HermesChanged = \$ChangedFiles | Where-Object { \$_ -like 'hermes/*' }
 \$HermesScript = Join-Path \$RepoDir 'scripts\setup_hermes_agents.ps1'
 if (\$SyncHermes -and (Test-Path -LiteralPath \$HermesScript)) {
@@ -317,6 +375,7 @@ if [[ "${DRY_RUN}" == "1" ]]; then
     echo "    Target:     ${PC_HOST}"
     echo "    PC Dir:     ${PC_REPO_DIR}"
     echo "    PC Python:  ${PC_PYTHON:-<auto-detect .venv>}"
+    echo "    Extras:     $([[ "${SKIP_EXTRAS}" == "1" ]] && echo "skip" || ([[ "${INSTALL_EXTRAS}" == "1" ]] && echo "force install" || echo "auto-install if missing"))"
     echo ""
     echo "==> [DRY RUN] Remote PowerShell script:"
     printf '%s\n' "${REMOTE_PS}"
