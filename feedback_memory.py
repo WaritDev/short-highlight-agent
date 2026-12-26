@@ -25,9 +25,24 @@ from typing import Any
 from pipeline_utils import clamp
 
 _GLOSSARY_PREFIX_RE = re.compile(r"^(?:แก้คำ|แก้เป็น|ศัพท์|คำ|fix|glossary)\s*[:：]\s*(.+)$", re.IGNORECASE)
-_SUB_CMD_RE = re.compile(r"^/sub(?:@\w+)?\s+(\S+)\s*\n([\s\S]+)$", re.IGNORECASE)
-_SUB_CMD_SINGLELINE_RE = re.compile(r"^/sub(?:@\w+)?\s+(\S+)\s+(.+)$", re.IGNORECASE)
-_OPTIONAL_SUB_REPLY_PREFIX_RE = re.compile(r"^(?:/sub|sub|ซับ)\s*[:：]?\s*\n?", re.IGNORECASE)
+_SUB_CMD_RE = re.compile(r"^/sub(?:@\w+)?[ \t]+(\S+)[ \t]*\n([\s\S]+)$", re.IGNORECASE)
+_SUB_CMD_SINGLELINE_RE = re.compile(r"^/sub(?:@\w+)?[ \t]+(\S+)[ \t]+(.+)$", re.IGNORECASE)
+_OPTIONAL_SUB_REPLY_PREFIX_RE = re.compile(r"^(?:/sub(?:@\w+)?|sub|ซับ)(?:\s*[:：]\s*|\s+)", re.IGNORECASE)
+
+
+def _has_explicit_reply_prefix(text: str) -> bool:
+    """Return True when a direct reply explicitly starts with /sub, sub:, or ซับ:."""
+    return bool(_OPTIONAL_SUB_REPLY_PREFIX_RE.match((text or "").strip()))
+
+
+def _strip_optional_reply_prefix(text: str) -> str:
+    """Strip an optional `/sub`, `sub:`, or `ซับ:` header if a user typed one inside a direct reply."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if _has_explicit_reply_prefix(cleaned):
+        return _OPTIONAL_SUB_REPLY_PREFIX_RE.sub("", cleaned, count=1).strip()
+    return cleaned
 
 
 def build_clip_feedback_markup(
@@ -177,14 +192,6 @@ def _parse_sub_command(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _strip_optional_reply_prefix(text: str) -> str:
-    """Strip an optional `/sub:` or `ซับ:` header if a user typed one inside a direct reply."""
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return ""
-    if re.match(r"^(?:/sub|sub|ซับ)\s*[:：]", cleaned, re.IGNORECASE):
-        return _OPTIONAL_SUB_REPLY_PREFIX_RE.sub("", cleaned, count=1).strip()
-    return cleaned
 
 
 def load_pending_subtitle_jobs(data_root: Path) -> list[dict[str, Any]]:
@@ -271,6 +278,7 @@ def sync_telegram_feedback(
     telegram_cfg: dict[str, Any],
     data_root: Path,
     logger: logging.Logger | None = None,
+    reply_prefix_optional: bool = True,
 ) -> dict[str, Any]:
     """Unified Telegram getUpdates poller for button taps, glossary replies, and HITL subtitle scripts.
 
@@ -440,17 +448,21 @@ def sync_telegram_feedback(
             sub_cmd = _parse_sub_command(text)
             if sub_cmd is not None:
                 cmd_clip_id, cmd_script = sub_cmd
-                target_clip = matched or _lookup_delivered(
+                # When replying directly to a clean draft with `/sub <text>` where the first token is not a clip_id,
+                # treat it as an explicit-prefix reply for the replied clip rather than failing lookup.
+                by_id_clip = _lookup_delivered(
                     delivered_rows,
                     clip_id=cmd_clip_id,
                     match_clip_id_only=True,
                 )
-                if target_clip is not None:
-                    if _enqueue_subtitle_job(target_clip, cmd_script, msg_id):
+                if by_id_clip is not None:
+                    if _enqueue_subtitle_job(by_id_clip, cmd_script, msg_id):
                         subtitle_requests += 1
-                elif logger:
-                    logger.warning("Received /sub for unknown clip_id=%s; skipping.", cmd_clip_id)
-                continue
+                    continue
+                if matched is None:
+                    if logger:
+                        logger.warning("Received /sub for unknown clip_id=%s; skipping.", cmd_clip_id)
+                    continue
 
             new_terms = _extract_glossary_terms(text)
             for term in new_terms:
@@ -464,6 +476,7 @@ def sync_telegram_feedback(
                 and bool(matched.get("is_clean_draft", False))
                 and not new_terms
                 and not text.startswith(("!", "/fb"))
+                and (reply_prefix_optional or _has_explicit_reply_prefix(text))
             ):
                 clean_script = _strip_optional_reply_prefix(text)
                 if clean_script:
@@ -524,9 +537,15 @@ def collect_subtitle_requests_from_telegram(
     telegram_cfg: dict[str, Any],
     data_root: Path,
     logger: logging.Logger | None = None,
+    reply_prefix_optional: bool = True,
 ) -> list[dict[str, Any]]:
     """Poll Telegram via the unified feedback offset and return all pending HITL subtitle jobs."""
-    sync_telegram_feedback(telegram_cfg=telegram_cfg, data_root=data_root, logger=logger)
+    sync_telegram_feedback(
+        telegram_cfg=telegram_cfg,
+        data_root=data_root,
+        logger=logger,
+        reply_prefix_optional=reply_prefix_optional,
+    )
     return load_pending_subtitle_jobs(data_root)
 
 

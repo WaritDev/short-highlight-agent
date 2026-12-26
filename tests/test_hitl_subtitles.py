@@ -661,6 +661,76 @@ class TestFeedbackMemoryHitlReplies(unittest.TestCase):
             self.assertEqual(len(remaining), 1)
             self.assertEqual(remaining[0]["clip_id"], "clip_02")
 
+    def test_reply_prefix_required_when_reply_prefix_optional_is_false(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            feedback_memory.record_delivered_clip(
+                delivered_path=root / "delivered_clips.jsonl",
+                run_id="20261226_120000",
+                clip={"clip_id": "clip_01", "category": "intense_clutch", "viral_score": 9.0, "duration": 20.0},
+                telegram_message_id=2001,
+                package_dir=root / "pkg1",
+                clean_mp4_path=root / "clip_01_clean.mp4",
+                mic_wav_path=root / "mic.wav",
+                is_clean_draft=True,
+            )
+
+            updates = {
+                "ok": True,
+                "result": [
+                    {
+                        "update_id": 301,
+                        "message": {
+                            "message_id": 2050,
+                            "chat": {"id": "99999"},
+                            "reply_to_message": {"message_id": 2001},
+                            "text": "เด็ดมากช็อตนี้",
+                        },
+                    },
+                    {
+                        "update_id": 302,
+                        "message": {
+                            "message_id": 2051,
+                            "chat": {"id": "99999"},
+                            "reply_to_message": {"message_id": 2001},
+                            "text": "ซับ: เฮ้ย โลว์แล้วเพื่อน!",
+                        },
+                    },
+                    {
+                        "update_id": 303,
+                        "message": {
+                            "message_id": 2052,
+                            "chat": {"id": "99999"},
+                            "reply_to_message": {"message_id": 2001},
+                            "text": "/sub\nบรรทัดหนึ่ง\nบรรทัดสอง",
+                        },
+                    },
+                ],
+            }
+            fake_req = types.SimpleNamespace(
+                get=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock(), json=lambda: updates)),
+                post=mock.Mock(return_value=mock.Mock(raise_for_status=mock.Mock())),
+            )
+            tg_cfg = {"enabled": True, "bot_token": "tok", "chat_id": "99999"}
+            with mock.patch.dict(sys.modules, {"requests": fake_req}):
+                jobs = feedback_memory.collect_subtitle_requests_from_telegram(
+                    tg_cfg,
+                    data_root=root,
+                    reply_prefix_optional=False,
+                )
+
+            # Plain reply went to normal feedback memory; only prefixed replies became subtitle jobs
+            self.assertEqual(len(jobs), 2)
+            self.assertEqual(jobs[0]["reply_message_id"], 2051)
+            self.assertEqual(jobs[0]["script_text"], "เฮ้ย โลว์แล้วเพื่อน!")
+            self.assertEqual(jobs[1]["reply_message_id"], 2052)
+            self.assertEqual(jobs[1]["script_text"], "บรรทัดหนึ่ง\nบรรทัดสอง")
+
+            fb_rows = feedback_memory._read_jsonl(root / "feedback_memory.jsonl")
+            self.assertEqual(len(fb_rows), 1)
+            self.assertEqual(fb_rows[0]["verdict"], "like")
+            self.assertEqual(fb_rows[0]["note"], "เด็ดมากช็อตนี้")
+
 
 class TestMainPipelineHitlPhases(unittest.TestCase):
     def tearDown(self) -> None:
@@ -891,6 +961,7 @@ class TestMainPipelineHitlPhases(unittest.TestCase):
             custom_out = tmp / "custom_final.mp4"
 
             def fake_burn(clean_mp4, ass_path, output_mp4, config, fonts_dir=None, remotion_caption_json=None, logger=None):
+                self.assertTrue(Path(output_mp4).is_absolute())
                 Path(output_mp4).write_bytes(b"MANUAL_FINAL_MP4")
                 return Path(output_mp4)
 

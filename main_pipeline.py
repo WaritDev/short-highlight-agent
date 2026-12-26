@@ -698,11 +698,11 @@ def apply_human_subtitles_to_package(
         )
 
     if output_mp4_path is not None:
-        final_mp4 = Path(output_mp4_path)
+        final_mp4 = Path(output_mp4_path).resolve()
     elif resolved_clean.stem.endswith("_clean"):
-        final_mp4 = resolved_clean.with_name(f"{resolved_clean.stem[:-6]}.mp4")
+        final_mp4 = resolved_clean.with_name(f"{resolved_clean.stem[:-6]}.mp4").resolve()
     else:
-        final_mp4 = output_shorts_dir / f"{package_name}_final.mp4"
+        final_mp4 = (output_shorts_dir / f"{package_name}_final.mp4").resolve()
 
     fonts_dir_val = resolved_paths.get("fonts_dir")
     fonts_dir = Path(fonts_dir_val) if fonts_dir_val and Path(fonts_dir_val).is_dir() else None
@@ -754,11 +754,14 @@ def process_pending_subtitle_replies(
     resolve_imports_dir = resolved_paths["resolve_imports_dir"]
     telegram_cfg = config.get("telegram", {})
 
+    reply_prefix_optional = bool((config.get("subtitles") or {}).get("reply_prefix_optional", True))
+
     with _force_ipv4_for_telegram():
         pending_jobs = collect_subtitle_requests_from_telegram(
             telegram_cfg=telegram_cfg,
             data_root=data_root,
             logger=logger,
+            reply_prefix_optional=reply_prefix_optional,
         )
 
     if not pending_jobs:
@@ -910,6 +913,7 @@ def run_pipeline(
                 telegram_cfg=config.get("telegram", {}),
                 data_root=data_root,
                 logger=logger,
+                reply_prefix_optional=bool(sub_cfg.get("reply_prefix_optional", True)),
             )
 
     # Step 1: Audio extraction, dB spikes, Whisper transcription + VRAM cleanup
