@@ -24,6 +24,7 @@ INSTALL_DEPS="${DEPLOY_INSTALL_DEPS:-0}"
 INSTALL_EXTRAS="${DEPLOY_INSTALL_EXTRAS:-0}"
 SKIP_EXTRAS="${DEPLOY_SKIP_EXTRAS:-0}"
 SYNC_HERMES="${DEPLOY_SYNC_HERMES:-0}"
+SETUP_REPLY_TASK="${DEPLOY_SETUP_REPLY_TASK:-0}"
 DRY_RUN=0
 
 usage() {
@@ -43,6 +44,7 @@ Options:
   --install-extras          Force install/update Remotion (`npm install`) & `stable-ts` on WARIT-PC
   --skip-extras             Skip auto-install of Remotion (`node_modules`) & `stable-ts`
   --sync-hermes             Run scripts\setup_hermes_agents.ps1 on WARIT-PC after pull
+  --setup-reply-task        Register/update Phase 2 Telegram reply Scheduled Task on WARIT-PC
   --dry-run                 Show plan and remote PowerShell script without pushing or SSHing
   -h, --help                Show this help message
 EOF
@@ -100,6 +102,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --sync-hermes)
             SYNC_HERMES=1
+            shift
+            ;;
+        --setup-reply-task)
+            SETUP_REPLY_TASK=1
             shift
             ;;
         --dry-run)
@@ -187,6 +193,7 @@ PS_INSTALL_DEPS=$([[ "${INSTALL_DEPS}" == "1" ]] && echo '$true' || echo '$false
 PS_INSTALL_EXTRAS=$([[ "${INSTALL_EXTRAS}" == "1" ]] && echo '$true' || echo '$false')
 PS_SKIP_EXTRAS=$([[ "${SKIP_EXTRAS}" == "1" ]] && echo '$true' || echo '$false')
 PS_SYNC_HERMES=$([[ "${SYNC_HERMES}" == "1" ]] && echo '$true' || echo '$false')
+PS_SETUP_REPLY_TASK=$([[ "${SETUP_REPLY_TASK}" == "1" ]] && echo '$true' || echo '$false')
 PS_SKIP_REMOTE_CHECK=$([[ "${SKIP_REMOTE_CHECK}" == "1" ]] && echo '$true' || echo '$false')
 
 REMOTE_PS="$(cat <<EOF
@@ -200,6 +207,7 @@ try {
 \$ForceInstallExtras = ${PS_INSTALL_EXTRAS}
 \$SkipExtras = ${PS_SKIP_EXTRAS}
 \$SyncHermes = ${PS_SYNC_HERMES}
+\$SetupReplyTask = ${PS_SETUP_REPLY_TASK}
 \$SkipRemoteCheck = ${PS_SKIP_REMOTE_CHECK}
 
 function Assert-LastExit {
@@ -332,6 +340,13 @@ if (\$SyncHermes -and (Test-Path -LiteralPath \$HermesScript)) {
     Assert-LastExit 'setup_hermes_agents.ps1'
 } elseif (\$HermesChanged) {
     Write-Host 'NOTE: hermes/ changed in this deploy. Re-run with --sync-hermes if you want to update installed Hermes agents.'
+}
+
+\$ReplyTaskScript = Join-Path \$RepoDir 'scripts\setup_subtitle_reply_task.ps1'
+if (\$SetupReplyTask -and (Test-Path -LiteralPath \$ReplyTaskScript)) {
+    Write-Host '==> [PC] Registering Phase 2 Telegram subtitle reply Scheduled Task...'
+    & \$ReplyTaskScript -StartNow
+    Assert-LastExit 'setup_subtitle_reply_task.ps1'
 }
 
 if (-not \$SkipRemoteCheck) {

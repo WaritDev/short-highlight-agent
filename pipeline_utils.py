@@ -282,10 +282,11 @@ def setup_logger(name: str, log_dir: Path | None = None, level: int = logging.IN
         except OSError:
             pass
 
-    stream_handler = logging.StreamHandler(sys.stdout)
-    stream_handler.setLevel(level)
-    stream_handler.setFormatter(formatter)
-    logger.addHandler(stream_handler)
+    if sys.stdout is not None:
+        stream_handler = logging.StreamHandler(sys.stdout)
+        stream_handler.setLevel(level)
+        stream_handler.setFormatter(formatter)
+        logger.addHandler(stream_handler)
 
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)
