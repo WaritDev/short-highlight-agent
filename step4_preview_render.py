@@ -1159,9 +1159,11 @@ def burn_subtitles_on_clean_master(
     transparent Remotion kinetic caption overlay via scripts.render_remotion_overlay.render_overlay_mov
     and composite it; falls back cleanly to FFmpeg ass= subtitle burn if unavailable or None.
     """
-    clean_mp4 = Path(clean_mp4)
-    ass_path = Path(ass_path)
-    output_mp4 = Path(output_mp4)
+    clean_mp4 = Path(clean_mp4).resolve()
+    ass_path = Path(ass_path).resolve()
+    output_mp4 = Path(output_mp4).resolve()
+    if remotion_caption_json is not None:
+        remotion_caption_json = Path(remotion_caption_json).resolve()
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     paths_cfg = config.get("paths", {})
@@ -1190,7 +1192,7 @@ def burn_subtitles_on_clean_master(
                     logger=logger,
                 )
                 if rendered is not None:
-                    r_path = Path(rendered)
+                    r_path = Path(rendered).resolve()
                     if r_path.is_file() and r_path.stat().st_size > 0:
                         caption_overlay = r_path
             except Exception as exc:

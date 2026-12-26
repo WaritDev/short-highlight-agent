@@ -424,7 +424,7 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
                     config=cfg,
                 )
 
-            self.assertEqual(result, final_mp4)
+            self.assertEqual(result, final_mp4.resolve())
             self.assertTrue(final_mp4.exists())
             self.assertEqual(len(calls), 2)
             # Fast pass keeps mastered audio untouched (-c:a copy) and uses ass= with fontsdir
@@ -498,6 +498,70 @@ class TestCleanMasterRemotionAndPhase2Burn(unittest.TestCase):
             self.assertEqual(len(cmds_fb), 1)
             self.assertIn("-vf", cmds_fb[0])
             self.assertIn("ass=preview_burn.ass", cmds_fb[0][cmds_fb[0].index("-vf") + 1])
+
+    def test_burn_subtitles_on_clean_master_resolves_relative_paths(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            pkg, _, cfg = _make_package(tmp, with_burn_ass=True)
+            clean_abs = tmp / "Output_Shorts" / "2026-12-26_clip_01_clean.mp4"
+            clean_abs.write_bytes(b"CLEAN")
+            ass_abs = Path(pkg["burn_ass_path"]).resolve()
+            cap_abs = (Path(pkg["package_dir"]) / "remotion_captions.json").resolve()
+            cap_abs.write_text(json.dumps({"renderCaptions": True, "captions": []}), encoding="utf-8")
+            out_abs = tmp / "final_out" / "subbed.mp4"
+
+            captured: list[tuple[list[str], Path]] = []
+
+            def fake_run(cmd, **kwargs):
+                captured.append((cmd, Path(kwargs["cwd"])))
+                Path(cmd[-1]).write_bytes(b"SUBBED")
+                return mock.Mock(returncode=0)
+
+            seen_cap_json: list[Path] = []
+
+            def fake_cap_render(props_json_path, output_path, remotion_cfg=None, logger=None):
+                seen_cap_json.append(Path(props_json_path))
+                return None  # Trigger ASS fallback while still validating props path resolution
+
+            fake_rem_mod = types.SimpleNamespace(render_overlay_mov=fake_cap_render)
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                rel_clean = Path("Output_Shorts/2026-12-26_clip_01_clean.mp4")
+                rel_ass = Path("Resolve_Imports/2026-12-26_clip_01/preview_burn.ass")
+                rel_out = Path("final_out/subbed.mp4")
+                rel_cap = Path("Resolve_Imports/2026-12-26_clip_01/remotion_captions.json")
+
+                with mock.patch("step4_preview_render.importlib.import_module", return_value=fake_rem_mod):
+                    with mock.patch("step4_preview_render.run_command", side_effect=fake_run):
+                        result = step4_preview_render.burn_subtitles_on_clean_master(
+                            clean_mp4=rel_clean,
+                            ass_path=rel_ass,
+                            output_mp4=rel_out,
+                            config=cfg,
+                            remotion_caption_json=rel_cap,
+                        )
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(result, out_abs)
+            self.assertTrue(out_abs.is_file())
+            self.assertEqual(len(seen_cap_json), 1)
+            self.assertTrue(seen_cap_json[0].is_absolute())
+            self.assertEqual(seen_cap_json[0], cap_abs)
+
+            self.assertEqual(len(captured), 1)
+            cmd, used_cwd = captured[0]
+            self.assertEqual(used_cwd, ass_abs.parent)
+            in_arg = Path(cmd[cmd.index("-i") + 1])
+            out_arg = Path(cmd[-1])
+            self.assertTrue(in_arg.is_absolute())
+            self.assertTrue(out_arg.is_absolute())
+            self.assertEqual(in_arg, clean_abs)
+            self.assertEqual(out_arg, out_abs)
 
     def test_backward_compat_default_burn_and_gameplay_only_vfx(self) -> None:
         with tempfile.TemporaryDirectory() as td:
